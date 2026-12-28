@@ -2,6 +2,8 @@
 
 A native QUIC transport ([RFC 9000](https://www.rfc-editor.org/rfc/rfc9000.html), [RFC 9001](https://www.rfc-editor.org/rfc/rfc9001.html), [RFC 9002](https://www.rfc-editor.org/rfc/rfc9002.html)) for Base, with a deterministic core driven by datagrams and time, and a driver over [`base-scheduler`](https://github.com/base-rs/base-scheduler) packet and timer capabilities. It is in development.
 
+The workspace also holds [`base-quic-wire`](crates/wire/readme.md), the version-independent formats that endpoints and the stateless router share.
+
 ## Agent Context
 
 Run `cargo bake agent:context:install` to install dependency context and skills under `.agents/`.

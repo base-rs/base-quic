@@ -11,8 +11,12 @@ keywords = ["quic", "transport", "protocol", "network"]
 categories = ["network-programming"]
 include = ["src/**", "design/**", "/Cargo.toml", "/readme.md", "/license.md"]
 
+[dependencies]
+base-quic-wire = { version = "0.0.0", path = "crates/wire" }
+
 [workspace]
-members = ["bake"]
+members = ["crates/wire", "bake"]
+exclude = ["crates/wire/fuzz"]
 resolver = "3"
 
 [workspace.metadata.bake]

@@ -197,6 +197,9 @@ dependencies = [
 [[package]]
 name = "base-quic"
 version = "0.0.0"
+dependencies = [
+ "base-quic-wire",
+]
 
 [[package]]
 name = "base-quic-bake"
@@ -205,6 +208,10 @@ dependencies = [
  "bake",
  "base-project",
 ]
+
+[[package]]
+name = "base-quic-wire"
+version = "0.0.0"
 
 [[package]]
 name = "base-security"
