@@ -284,6 +284,8 @@ fn every_packet_number_size_round_trips_in_the_least_packet() {
             {
                 assert_eq!(packet.len(), offset + PROTECTED_SIZE_LOWER_LIMIT);
                 let first = packet[0];
+                // Sealing writes the whole packet number over whatever the bytes held.
+                packet[offset..offset + size].fill(0xff);
                 // The packet as the key alone seals it, before header protection.
                 let mut expected = packet.clone();
                 expected[offset..offset + size]

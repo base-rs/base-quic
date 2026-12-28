@@ -114,8 +114,10 @@ fuzz_target!(|input: Input<'_>| {
     }
     let packet_number = PacketNumber::new(packet_number & PacketNumber::MAX.value()).unwrap();
     let size = usize::from(packet[0] & 0x03) + 1;
-    packet[offset..offset + size].copy_from_slice(&packet_number.value().to_be_bytes()[8 - size..]);
-    let unprotected = packet.clone();
+    // Sealing writes the packet number over whatever the bytes held.
+    let mut unprotected = packet.clone();
+    unprotected[offset..offset + size]
+        .copy_from_slice(&packet_number.value().to_be_bytes()[8 - size..]);
     let end = packet.len() - TAG_SIZE;
     seal(&keys, packet_number, offset, &mut packet).unwrap();
     let largest = packet_number
