@@ -5,16 +5,28 @@
 
 #![no_main]
 
-use base_quic_wire::{Header, Version, VersionNegotiation};
+use base_quic_wire::{Header, Version, VersionNegotiation, VersionNegotiationError};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|input: &[u8]| {
     let Ok(Header::Long(header)) = Header::parse(input, |_| None) else {
         return;
     };
-    if let Ok(negotiation) = VersionNegotiation::parse(header) {
-        assert_eq!(header.version(), Version::NEGOTIATION);
-        assert_eq!(negotiation.versions().len() * 4, header.remainder().len());
+    // The outcome a model of RFC 8999 §6 expects.
+    let remainder = header.remainder().len();
+    let expected = if header.version() != Version::NEGOTIATION {
+        Err(VersionNegotiationError::OtherVersion)
+    } else if remainder == 0 {
+        Err(VersionNegotiationError::NoVersions)
+    } else if !remainder.is_multiple_of(4) {
+        Err(VersionNegotiationError::PartialVersion)
+    } else {
+        Ok(())
+    };
+    let parsed = VersionNegotiation::parse(header);
+    assert_eq!(parsed.map(|_| ()), expected);
+    if let Ok(negotiation) = parsed {
+        assert_eq!(negotiation.versions().len() * 4, remainder);
         let listed: Vec<Version> = negotiation.versions().collect();
         assert!(
             listed
