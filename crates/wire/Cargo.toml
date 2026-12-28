@@ -1,0 +1,14 @@
+[package]
+name = "base-quic-wire"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+repository = "https://github.com/base-rs/base-quic"
+description = "QUIC's version-independent headers, variable-length integers, Version Negotiation and routable connection identifiers, without I/O"
+readme = "readme.md"
+keywords = ["quic", "quic-lb", "protocol", "no-std"]
+categories = ["network-programming", "no-std"]
+include = ["src/**", "/Cargo.toml", "/readme.md", "/license.md"]
+
+[dependencies]

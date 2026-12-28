@@ -1,0 +1,37 @@
+[package]
+name = "base-quic-wire-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+base-quic-wire = { path = ".." }
+libfuzzer-sys = "0.4.13"
+
+[[bin]]
+name = "header"
+path = "fuzz_targets/header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "var_int"
+path = "fuzz_targets/var_int.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "version_negotiation"
+path = "fuzz_targets/version_negotiation.rs"
+test = false
+doc = false
+bench = false
+
+# Fuzzing needs a nightly toolchain, so this stays outside the main workspace.
+[workspace]
+members = ["."]
