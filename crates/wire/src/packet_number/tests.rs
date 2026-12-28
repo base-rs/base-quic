@@ -162,7 +162,7 @@ fn ties_go_to_the_later_candidate() {
         PacketNumber::decode(0x7f, 1, Some(number(0x1fe))),
         Ok(number(0x27f))
     );
-    // One less below is nearer, and stays.
+    // A candidate one nearer below stays.
     assert_eq!(
         PacketNumber::decode(0x80, 1, Some(number(0x1fe))),
         Ok(number(0x180))

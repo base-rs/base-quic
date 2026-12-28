@@ -16,7 +16,7 @@ const LENGTH_FIELD_SIZE: usize = 2;
 const LENGTH_LIMIT: u16 = (1 << 14) - 1;
 
 /// The least Length of a protected packet, in bytes: header protection samples 16 bytes starting 4 after the packet number's start, and a receiver discards a packet too short for its sample ([RFC 9001 §5.4.2](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.4.2)).
-const LENGTH_MINIMUM: u64 = 20;
+const LENGTH_LOWER_LIMIT: u64 = 20;
 
 /// The largest token a sender writes, in bytes: more than any datagram holds.
 const TOKEN_SIZE_LIMIT: usize = u16::MAX as usize;
@@ -97,7 +97,7 @@ impl<'a> LongPacket<'a> {
         };
         let (length, field_size) =
             VarInt::decode(&packet[at..]).ok_or(LongPacketError::Truncated)?;
-        if length.value() < LENGTH_MINIMUM {
+        if length.value() < LENGTH_LOWER_LIMIT {
             return Err(LongPacketError::TooShort);
         }
         let protected_at = at + field_size;
@@ -320,11 +320,11 @@ impl LongHeaderLayout {
         self.packet_number_size
     }
 
-    /// Writes into `header`, the bytes [`LongHeaderFields::encode`] wrote to, the Length field for `size` bytes of packet number, payload and AEAD tag, returning `None`, writing nothing, if `size` exceeds 16383 bytes, the two-byte field's limit, is less than 20 bytes, too few for header protection's sample, so that the payload needs padding, or `header` is shorter than the layout.
+    /// Writes into `header`, the bytes [`LongHeaderFields::encode`] wrote to, the Length field for `size` bytes of packet number, payload and AEAD tag, returning `None`, writing nothing, if `size` exceeds 16383 bytes, the two-byte field's limit, is less than 20 bytes, too few for header protection's sample, in which case the payload needs padding first, or `header` is shorter than the layout.
     pub fn set_length(&self, header: &mut [u8], size: usize) -> Option<()> {
         let field = header.get_mut(self.length_at..self.packet_number_at)?;
         let size = u16::try_from(size).ok().filter(|&size| {
-            (LENGTH_MINIMUM..=u64::from(LENGTH_LIMIT)).contains(&u64::from(size))
+            (LENGTH_LOWER_LIMIT..=u64::from(LENGTH_LIMIT)).contains(&u64::from(size))
         })?;
         field.copy_from_slice(&length_field(size));
         Some(())
