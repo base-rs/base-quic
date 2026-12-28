@@ -12,11 +12,12 @@ use crate::transport_parameters::Role;
 use crate::wire::PacketNumber;
 use base_endpoint::tls::TlsSession;
 use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 
 mod handshake;
 
-/// A payload key that XORs the payload with its identifier and tags it with a sum of its identifier, the packet number, the header and the ciphertext, so that keys of different identifiers never open each other's packets.
+/// A payload key that XORs the payload with its identifier and tags it with a hash of its identifier, the packet number, the header and the ciphertext, so that keys of different identifiers never open each other's packets.
 #[derive(Clone, Debug)]
 struct Key {
     id: u8,
@@ -33,12 +34,13 @@ fn key(id: u8) -> Key {
 }
 
 impl Key {
+    /// A SipHash of the identifier, the packet number, the header and the ciphertext, twice with different prefixes, so that a changed bit cancels out of no sum.
     fn tag(&self, packet_number: u64, header: &[u8], ciphertext: &[u8]) -> [u8; TAG_SIZE] {
-        let mut tag = [self.id; TAG_SIZE];
-        tag[..8].copy_from_slice(&packet_number.to_le_bytes());
-        for (index, byte) in header.iter().chain(ciphertext).enumerate() {
-            tag[index % TAG_SIZE] =
-                tag[index % TAG_SIZE].wrapping_add(*byte).rotate_left(3) ^ self.id;
+        let mut tag = [0; TAG_SIZE];
+        for (half, prefix) in tag.as_chunks_mut::<8>().0.iter_mut().zip([0_u8, 1]) {
+            let mut hasher = DefaultHasher::new();
+            (prefix, self.id, packet_number, header, ciphertext).hash(&mut hasher);
+            half.copy_from_slice(&hasher.finish().to_le_bytes());
         }
         tag
     }
@@ -298,7 +300,7 @@ fn one_rtt(role: Role, mut session: Session) -> Crypto<Session> {
     ));
     let mut crypto = new(role, session);
     let mut output = Vec::new();
-    while crypto.write_handshake(&mut output).is_some() {}
+    while crypto.write_handshake(&mut output).unwrap().is_some() {}
     crypto
 }
 
@@ -383,7 +385,7 @@ fn handshake_data_names_its_level_and_offset_and_moves_levels_on_each_key_change
     let mut output = Vec::new();
     let mut written = || {
         let mut written = Vec::new();
-        while let Some(data) = crypto.write_handshake(&mut output) {
+        while let Some(data) = crypto.write_handshake(&mut output).unwrap() {
             written.push((data, output.len()));
         }
         written
@@ -842,5 +844,220 @@ fn integrity_failures_at_the_handshake_levels_count_too() {
     assert_eq!(
         open(&mut crypto, Level::Initial, forged),
         Err(OpenError::Close(TransportErrorCode::AEAD_LIMIT_REACHED))
+    );
+}
+
+const PROTOCOL_VIOLATION: Result<(), TransportErrorCode> =
+    Err(TransportErrorCode::PROTOCOL_VIOLATION);
+const KEY_UPDATE_ERROR: Result<(Vec<u8>, bool), OpenError> =
+    Err(OpenError::Close(TransportErrorCode::KEY_UPDATE_ERROR));
+
+/// A client whose session yields Handshake keys, then 1-RTT keys, on its first writes.
+fn client_writing_keys() -> Crypto<Session> {
+    let mut session = Session::default();
+    session.writes.extend([
+        (
+            Vec::new(),
+            Some(KeyChange::Handshake(keys(HANDSHAKE.0, HANDSHAKE.1))),
+        ),
+        (
+            Vec::new(),
+            Some(KeyChange::OneRtt(keys(ONE_RTT.0, ONE_RTT.1))),
+        ),
+    ]);
+    new(Role::Client, session)
+}
+
+#[test]
+fn an_earlier_level_carries_only_data_already_received() {
+    let mut crypto = client_writing_keys();
+    assert_eq!(
+        crypto.receive_crypto(Level::Initial, 0, b"server hello"),
+        Ok(())
+    );
+    assert!(crypto.write_handshake(&mut Vec::new()).unwrap().is_some());
+    // Retransmissions of what was read, and empty frames, are ignored.
+    assert_eq!(
+        crypto.receive_crypto(Level::Initial, 0, b"server hello"),
+        Ok(())
+    );
+    assert_eq!(crypto.receive_crypto(Level::Initial, 7, b"hello"), Ok(()));
+    assert_eq!(crypto.receive_crypto(Level::Initial, 100, b""), Ok(()));
+    assert_eq!(crypto.session().read.len(), 1);
+    // Anything past it is not.
+    assert_eq!(
+        crypto.receive_crypto(Level::Initial, 7, b"hello!"),
+        PROTOCOL_VIOLATION
+    );
+    assert_eq!(
+        crypto.receive_crypto(Level::Initial, 12, b"x"),
+        PROTOCOL_VIOLATION
+    );
+    assert_eq!(crypto.session().read.len(), 1);
+}
+
+#[test]
+fn data_waiting_at_a_level_the_session_leaves_is_a_protocol_violation() {
+    // Initial data past a gap when Handshake keys arrive.
+    let mut crypto = client_writing_keys();
+    assert_eq!(crypto.receive_crypto(Level::Initial, 0, b"hello"), Ok(()));
+    assert_eq!(crypto.receive_crypto(Level::Initial, 10, b"late"), Ok(()));
+    assert_eq!(
+        crypto.write_handshake(&mut Vec::new()),
+        Err(TransportErrorCode::PROTOCOL_VIOLATION)
+    );
+    // Handshake data past a gap when a client's 1-RTT keys arrive.
+    let mut crypto = client_writing_keys();
+    assert!(crypto.write_handshake(&mut Vec::new()).unwrap().is_some());
+    assert_eq!(crypto.receive_crypto(Level::Handshake, 10, b"late"), Ok(()));
+    assert_eq!(
+        crypto.write_handshake(&mut Vec::new()),
+        Err(TransportErrorCode::PROTOCOL_VIOLATION)
+    );
+    // Handshake data past a gap when a server's handshake completes; its 1-RTT keys came earlier.
+    let mut crypto = one_rtt(Role::Server, Session::default());
+    assert_eq!(crypto.receive_crypto(Level::Handshake, 10, b"late"), Ok(()));
+    crypto.session.handshaking = false;
+    assert_eq!(
+        crypto.receive_crypto(Level::Handshake, 0, b"fin"),
+        PROTOCOL_VIOLATION
+    );
+    assert!(!crypto.is_confirmed());
+}
+
+#[test]
+fn a_client_replaces_its_initial_keys_after_a_retry_until_they_are_discarded() {
+    let mut crypto = new(Role::Client, Session::default());
+    crypto.replace_initial_keys(keys(7, 8));
+    assert_eq!(
+        sealed_by(&mut crypto, Level::Initial, LONG, 0, (7, 7)),
+        Ok(LONG)
+    );
+    let packet = peer_packet(8, 8, LONG, 0);
+    assert_eq!(
+        open(&mut crypto, Level::Initial, packet),
+        Ok((FRAMES.to_vec(), false))
+    );
+    let packet = peer_packet(INITIAL.1, INITIAL.1, LONG, 1);
+    assert_eq!(
+        open(&mut crypto, Level::Initial, packet),
+        Err(OpenError::Unauthentic)
+    );
+    let mut crypto = one_rtt(Role::Client, Session::default());
+    sealed_by(
+        &mut crypto,
+        Level::Handshake,
+        LONG,
+        0,
+        (HANDSHAKE.0, HANDSHAKE.0),
+    )
+    .unwrap();
+    crypto.replace_initial_keys(keys(7, 8));
+    assert!(!crypto.has_keys(Level::Initial));
+}
+
+#[test]
+fn no_key_update_before_the_handshake_is_confirmed_even_when_acknowledged() {
+    let mut crypto = one_rtt(Role::Client, Session::default());
+    sealed_by(&mut crypto, Level::OneRtt, SHORT, 0, (ONE_RTT.0, ONE_RTT.0)).unwrap();
+    crypto.on_acknowledged(number(0));
+    assert!(!crypto.update_keys());
+    crypto.confirm_handshake();
+    assert!(crypto.update_keys());
+}
+
+#[test]
+fn each_key_phase_needs_an_acknowledgment_of_its_own_packets() {
+    let mut crypto = confirmed(Session::default());
+    assert!(crypto.update_keys());
+    crypto.discard_previous_keys();
+    assert!(!crypto.update_keys(), "nothing is sent in the new phase");
+    crypto.on_acknowledged(number(0));
+    assert!(!crypto.update_keys(), "packet 0 is of the old phase");
+    sealed_by(
+        &mut crypto,
+        Level::OneRtt,
+        SHORT,
+        1,
+        (phase_ids(1).0, ONE_RTT.0),
+    )
+    .unwrap();
+    crypto.on_acknowledged(number(0));
+    assert!(!crypto.update_keys());
+    crypto.on_acknowledged(number(1));
+    assert!(crypto.update_keys());
+}
+
+#[test]
+fn a_key_updates_itself_at_half_its_confidentiality_limit_once_permitted() {
+    let session = Session {
+        confidentiality_limit: 4,
+        ..Session::default()
+    };
+    let mut crypto = confirmed(session);
+    assert!(crypto.update_keys());
+    crypto.discard_previous_keys();
+    let one = phase_ids(1);
+    assert_eq!(
+        sealed_by(&mut crypto, Level::OneRtt, SHORT, 1, (one.0, ONE_RTT.0)),
+        Ok(SHORT | 0x04)
+    );
+    crypto.on_acknowledged(number(1));
+    assert_eq!(
+        sealed_by(&mut crypto, Level::OneRtt, SHORT, 2, (one.0, ONE_RTT.0)),
+        Ok(SHORT | 0x04)
+    );
+    // Two of four sealed: the third packet updates first.
+    let two = phase_ids(2);
+    assert_eq!(
+        sealed_by(&mut crypto, Level::OneRtt, SHORT, 3, (two.0, ONE_RTT.0)),
+        Ok(SHORT)
+    );
+}
+
+#[test]
+fn the_packet_numbers_of_each_phase_bound_the_next() {
+    // A peer update numbered before the packet that started the current phase.
+    let mut crypto = one_rtt(Role::Client, Session::default());
+    assert!(open(&mut crypto, Level::OneRtt, peer_one_rtt(0, 1)).is_ok());
+    assert!(open(&mut crypto, Level::OneRtt, peer_one_rtt(1, 5)).is_ok());
+    crypto.discard_previous_keys();
+    assert_eq!(
+        open(&mut crypto, Level::OneRtt, peer_one_rtt(2, 4)),
+        KEY_UPDATE_ERROR
+    );
+    // The lowest of the current phase bounds the previous: packet 9 of the old phase, after packet 8 of the new, opens with no key.
+    let mut crypto = confirmed(Session::default());
+    assert!(crypto.update_keys());
+    assert_eq!(
+        open(&mut crypto, Level::OneRtt, peer_one_rtt(1, 10)),
+        Ok((FRAMES.to_vec(), true))
+    );
+    assert_eq!(
+        open(&mut crypto, Level::OneRtt, peer_one_rtt(1, 8)),
+        Ok((FRAMES.to_vec(), false))
+    );
+    assert_eq!(
+        open(&mut crypto, Level::OneRtt, peer_one_rtt(0, 9)),
+        Err(OpenError::Unauthentic)
+    );
+    // The highest of the current phase, not the latest, bounds the next.
+    let mut crypto = one_rtt(Role::Client, Session::default());
+    for packet_number in [5, 9, 7] {
+        assert!(open(&mut crypto, Level::OneRtt, peer_one_rtt(0, packet_number)).is_ok());
+    }
+    assert_eq!(
+        open(&mut crypto, Level::OneRtt, peer_one_rtt(1, 8)),
+        KEY_UPDATE_ERROR
+    );
+    // The highest of the previous phase bounds the current.
+    let mut crypto = confirmed(Session::default());
+    assert!(crypto.update_keys());
+    for packet_number in [9, 7] {
+        assert!(open(&mut crypto, Level::OneRtt, peer_one_rtt(0, packet_number)).is_ok());
+    }
+    assert_eq!(
+        open(&mut crypto, Level::OneRtt, peer_one_rtt(1, 8)),
+        KEY_UPDATE_ERROR
     );
 }

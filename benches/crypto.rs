@@ -100,7 +100,7 @@ fn connection() -> Crypto<Session> {
     let session = Session(connector);
     let initial = session.keys();
     let mut crypto = Crypto::new(Role::Client, session, initial);
-    crypto.write_handshake(&mut Vec::new()).unwrap();
+    crypto.write_handshake(&mut Vec::new()).unwrap().unwrap();
     assert!(crypto.has_keys(Level::OneRtt));
     crypto
 }

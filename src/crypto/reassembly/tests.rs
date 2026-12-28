@@ -194,7 +194,14 @@ fn frames_in_any_order_within_the_window_deliver_the_stream() {
         }
         let mut reassembly = Reassembly::default();
         let mut delivered = Vec::new();
+        // Each frame is refused at most until the window reaches it, so a bound on the attempts turns a reassembly that never delivers into a failure rather than a hang.
+        let mut attempts = 0;
         while !pending.is_empty() {
+            attempts += 1;
+            assert!(
+                attempts < 100_000,
+                "seed {seed}: frames are refused forever"
+            );
             let window = pending.len().min(1 + random.next(12) as usize);
             let (start, size) = pending.remove(random.next(window as u64) as usize);
             let next = delivered.len() as u64;
@@ -213,4 +220,39 @@ fn frames_in_any_order_within_the_window_deliver_the_stream() {
         assert_eq!(delivered, data, "seed {seed}");
         assert!(reassembly.buffer.is_empty());
     }
+}
+
+#[test]
+fn a_frame_ending_where_the_session_is_delivers_nothing() {
+    let data = stream(10);
+    let mut reassembly = Reassembly::default();
+    reassembly.receive(0, &data, |_| Ok(())).unwrap();
+    assert_eq!(
+        reassembly.receive(5, &data[5..], |_| unreachable!()),
+        Ok(())
+    );
+    assert_eq!(reassembly.delivered(), 10);
+    assert!(!reassembly.is_waiting());
+}
+
+#[test]
+fn offsets_near_the_end_of_the_range_saturate_and_are_refused() {
+    let mut reassembly = Reassembly::default();
+    assert_eq!(
+        reassembly.receive(u64::MAX - 2, b"saturates", |_| unreachable!()),
+        Err(TransportErrorCode::CRYPTO_BUFFER_EXCEEDED)
+    );
+}
+
+#[test]
+fn a_frame_in_order_may_be_larger_than_the_window() {
+    let data = stream(3 * CRYPTO_BUFFER_SIZE_LIMIT);
+    // Data waiting near both ends of the window is covered by one frame larger than the window.
+    let frames = [
+        (LIMIT - 30, 20),
+        (100, 50),
+        (0, 2 * CRYPTO_BUFFER_SIZE_LIMIT),
+        (2 * LIMIT, CRYPTO_BUFFER_SIZE_LIMIT),
+    ];
+    assert_eq!(receive(&data, &frames), data);
 }

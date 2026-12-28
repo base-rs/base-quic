@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! Two endpoints exchange 1-RTT packets, which the fuzzer reorders, drops and corrupts, while either updates its keys, acknowledges or discards its previous keys. An honest packet never closes the connection, and every packet that opens is the one that was sealed.
+//! Two endpoints exchange 1-RTT packets, which the fuzzer reorders, drops and corrupts, while either updates its keys, acknowledges or discards its previous keys. A model of each endpoint's key generations checks that an honest packet opens, as the one that was sealed, whenever its receiver holds its keys: those of the current phase, the next, or the previous while they are retained. It also checks that no other packet opens, and that an honest one never closes the connection.
 
 #![no_main]
 
@@ -19,8 +19,11 @@ struct Endpoint {
     crypto: Crypto<Session>,
     next: u64,
     largest: Option<PacketNumber>,
-    /// The packets sealed for the peer and not yet delivered, with their payloads.
-    in_flight: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The packets sealed for the peer and not yet delivered, with their payloads and the key generation that sealed them.
+    in_flight: Vec<(Vec<u8>, Vec<u8>, u64)>,
+    /// The model: the count of key updates this endpoint has made or followed, and whether it retains the previous keys.
+    generation: u64,
+    previous: bool,
 }
 
 fn endpoint(role: Role, even: bool) -> Endpoint {
@@ -35,13 +38,15 @@ fn endpoint(role: Role, even: bool) -> Endpoint {
     };
     let mut crypto = Crypto::new(role, session, keys(1, 2));
     let mut output = Vec::new();
-    while crypto.write_handshake(&mut output).is_some() {}
+    while crypto.write_handshake(&mut output).unwrap().is_some() {}
     crypto.confirm_handshake();
     Endpoint {
         crypto,
         next: 0,
         largest: None,
         in_flight: Vec::new(),
+        generation: 0,
+        previous: false,
     }
 }
 
@@ -68,7 +73,9 @@ fuzz_target!(|data: &[u8]| {
                     )
                     .unwrap();
                 endpoint.next += 1;
-                endpoint.in_flight.push((packet, payload));
+                endpoint
+                    .in_flight
+                    .push((packet, payload, endpoint.generation));
             }
             2 | 3 => {
                 let [first, second] = &mut endpoints;
@@ -81,32 +88,52 @@ fuzz_target!(|data: &[u8]| {
                     continue;
                 }
                 let index = usize::from(argument) % sender.in_flight.len();
-                let (mut packet, payload) = sender.in_flight.remove(index);
+                let (mut packet, payload, generation) = sender.in_flight.remove(index);
                 let corrupt = operation & 0x80 != 0;
                 if corrupt {
                     let at = usize::from(argument) % packet.len();
                     packet[at] ^= 1 << (argument % 8);
                 }
-                match receiver
+                let current = receiver.generation;
+                let held = generation == current
+                    || generation == current + 1
+                    || (generation + 1 == current && receiver.previous);
+                let result = receiver
                     .crypto
-                    .open(Level::OneRtt, receiver.largest, 1, &mut packet)
-                {
+                    .open(Level::OneRtt, receiver.largest, 1, &mut packet);
+                match result {
                     Ok(opened) => {
-                        if !corrupt {
-                            assert_eq!(&opened.plaintext[..8], &payload[..]);
-                        }
+                        assert!(!corrupt, "a corrupted packet opened");
+                        assert!(
+                            held,
+                            "a packet of generation {generation} opened at {current}"
+                        );
+                        assert_eq!(&opened.plaintext[..8], &payload[..]);
                         receiver.largest =
                             receiver.largest.max(Some(opened.header.packet_number()));
+                        if generation == current + 1 {
+                            receiver.generation = generation;
+                            receiver.previous = true;
+                        }
                     }
-                    Err(OpenError::Close(code)) => assert!(
-                        corrupt,
-                        "an honest packet closed the connection with {code}"
-                    ),
-                    Err(_) => {}
+                    Err(error) => {
+                        assert!(
+                            corrupt || !held,
+                            "an honest packet of generation {generation} failed at {current}: {error:?}"
+                        );
+                        assert!(
+                            corrupt || error == OpenError::Unauthentic,
+                            "an honest packet failed with {error:?}"
+                        );
+                    }
                 }
             }
             4 => {
-                endpoints[this].crypto.update_keys();
+                let endpoint = &mut endpoints[this];
+                if endpoint.crypto.update_keys() {
+                    endpoint.generation += 1;
+                    endpoint.previous = true;
+                }
             }
             5 => {
                 // The peer acknowledges the largest packet it received from this endpoint.
@@ -114,7 +141,10 @@ fuzz_target!(|data: &[u8]| {
                     endpoints[this].crypto.on_acknowledged(largest);
                 }
             }
-            6 => endpoints[this].crypto.discard_previous_keys(),
+            6 => {
+                endpoints[this].crypto.discard_previous_keys();
+                endpoints[this].previous = false;
+            }
             _ => {
                 // The packets in flight from this endpoint are lost.
                 endpoints[this].in_flight.clear();

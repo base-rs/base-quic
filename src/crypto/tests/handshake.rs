@@ -9,10 +9,6 @@ use crate::transport_parameters::Role;
 use crate::wire::PacketNumber;
 use base_endpoint::tls::{Acceptor, Configuration, Connector, Identity, TrustStore};
 
-/// A self-signed certificate for `localhost`, valid until 2126, and its P-256 key, made for these tests with `openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 36525 -subj /CN=localhost -addext subjectAltName=DNS:localhost -addext basicConstraints=critical,CA:FALSE -addext keyUsage=critical,digitalSignature -addext extendedKeyUsage=serverAuth`.
-const CERTIFICATE: &[u8] = include_bytes!("localhost.pem");
-const KEY: &[u8] = include_bytes!("localhost.key");
-
 const CONNECTION_ID: [u8; 8] = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
 
 /// The most handshake data a test packet carries, so that a flight takes several packets.
@@ -50,7 +46,7 @@ impl Endpoint {
     fn flush(&mut self) -> Vec<(Level, Vec<u8>)> {
         let mut packets = Vec::new();
         let mut output = Vec::new();
-        while let Some(data) = self.crypto.write_handshake(&mut output) {
+        while let Some(data) = self.crypto.write_handshake(&mut output).unwrap() {
             for (chunk, piece) in output.chunks(CHUNK_SIZE).enumerate() {
                 let offset = data.offset + (chunk * CHUNK_SIZE) as u64;
                 let payload = [&offset.to_be_bytes()[..], piece].concat();
@@ -90,9 +86,11 @@ impl Endpoint {
 
 /// A connected client and server, the client's handshake confirmed as `HANDSHAKE_DONE` would.
 fn connect() -> (Endpoint, Endpoint) {
-    let identity = Identity::parse_pem(CERTIFICATE, KEY).unwrap();
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let (certificate, key) = (generated.cert.pem(), generated.signing_key.serialize_pem());
+    let identity = Identity::parse_pem(certificate.as_bytes(), key.as_bytes()).unwrap();
     let acceptor = Acceptor::new(&Configuration::new().with_identity(identity)).unwrap();
-    let trust_store = TrustStore::parse_pem(CERTIFICATE).unwrap();
+    let trust_store = TrustStore::parse_pem(certificate.as_bytes()).unwrap();
     let connector = Connector::new(&Configuration::new().with_trust_store(trust_store)).unwrap();
 
     let session = connector

@@ -5,15 +5,19 @@
 //!
 //! A connection starts [`Crypto`] with its session and Initial keys. It passes the data of each CRYPTO frame it receives to [`receive_crypto`](Crypto::receive_crypto), and sends what [`write_handshake`](Crypto::write_handshake) gives in CRYPTO frames of the level it names. The session yields each level's keys through `write_handshake`, after reading the data they follow from, so a connection writes after each packet whose CRYPTO data it passed on, before it opens the next: otherwise a packet of the next level finds no keys. It protects and removes the protection of every packet through [`seal`](Crypto::seal) and [`open`](Crypto::open), which choose the keys.
 //!
+//! # Levels
+//!
+//! Each level's CRYPTO data reaches the session in order. Once the session reads at a later level, a packet of an earlier one may carry only data already received: anything past it, and any data still waiting at a level when the session moves on, closes the connection with `PROTOCOL_VIOLATION` ([RFC 9001 §4.1.3](https://www.rfc-editor.org/rfc/rfc9001.html#section-4.1.3)). The session reads at Handshake once it yields Handshake keys, and at 1-RTT once a client has 1-RTT keys or a server's handshake completes: a server writes 1-RTT data before it has read the client's Finished. 0-RTT is not offered, since the provider's interface gives no 0-RTT keys.
+//!
 //! # Discarding keys
 //!
-//! Keys are discarded on the schedule of [RFC 9001 §4.9](https://www.rfc-editor.org/rfc/rfc9001.html#section-4.9). A client discards its Initial keys when it first seals a Handshake packet, so it seals a datagram's Initial packet before its Handshake packet. A server discards them when a Handshake packet first opens. Both discard the Handshake keys when the handshake is confirmed: a server when its handshake completes, a client when the connection calls [`confirm_handshake`](Crypto::confirm_handshake) on receiving `HANDSHAKE_DONE`. [`has_keys`](Crypto::has_keys) tells the connection when to discard a level's recovery state too.
+//! Keys are discarded on the schedule of [RFC 9001 §4.9](https://www.rfc-editor.org/rfc/rfc9001.html#section-4.9). A client discards its Initial keys when it first seals a Handshake packet, so it seals a datagram's Initial packet before its Handshake packet. A server discards them when a Handshake packet first opens. Both discard the Handshake keys when the handshake is confirmed: a server when its handshake completes, a client when the connection calls [`confirm_handshake`](Crypto::confirm_handshake) on receiving `HANDSHAKE_DONE`. Since [`seal`](Crypto::seal), [`open`](Crypto::open) and [`receive_crypto`](Crypto::receive_crypto) discard keys as they go, the connection checks [`has_keys`](Crypto::has_keys) after them to discard a level's recovery state too. After a Retry, or a compatible version negotiation, a client replaces its Initial keys through [`replace_initial_keys`](Crypto::replace_initial_keys) (§5.2).
 //!
 //! # Key updates
 //!
-//! 1-RTT packets carry a key phase ([RFC 9001 §6](https://www.rfc-editor.org/rfc/rfc9001.html#section-6)). The keys of the next phase are derived when the phase before them starts, so that a packet whose key phase differs from the current one costs one AEAD, as every other does, whether or not it authenticates: timing reveals neither whether a key update happened nor whether the next keys had to be derived (§6.3, §9.5). A packet of the other phase opens with the previous keys if its packet number is less than every one of the current phase, and with the next keys otherwise, and if those authenticate, the peer has updated its keys and the endpoint updates its own. An endpoint updates its keys itself, through [`update_keys`](Crypto::update_keys) or when [`seal`](Crypto::seal) has used half of a key's confidentiality limit, once the handshake is confirmed, a packet of the current phase is acknowledged and the previous keys are discarded (§6.1). The connection discards those through [`discard_previous_keys`](Crypto::discard_previous_keys), three probe timeouts after [`Opened::key_phase_started`] (§6.5).
+//! 1-RTT packets carry a key phase ([RFC 9001 §6](https://www.rfc-editor.org/rfc/rfc9001.html#section-6)). The keys of the next phase are derived when the phase before them starts, so that a packet whose key phase differs from the current one costs one AEAD, as every other does: a forged packet of either phase costs the same, and timing does not show whether its key phase bit was valid (§6.3, §9.5). A packet of the other phase opens with the previous keys if its packet number is less than every one of the current phase, and with the next keys otherwise, and if those authenticate, the peer has updated its keys and the endpoint updates its own. That authentic update derives the keys of the phase after it as part of processing the packet, which §6.3 permits, though its timing can show when an update happened. An endpoint updates its keys itself, through [`update_keys`](Crypto::update_keys) or when [`seal`](Crypto::seal) has used half of a key's confidentiality limit, once the handshake is confirmed, a packet of the current phase is acknowledged and the previous keys are discarded (§6.1). The connection discards those through [`discard_previous_keys`](Crypto::discard_previous_keys), three probe timeouts after [`Opened::key_phase_started`] (§6.5).
 //!
-//! Choosing a key compares the packet's key phase and packet number, which whoever sent it knows, and reveals nothing else. Failed packets count toward the integrity limit across all keys of the connection, and sealed 1-RTT packets toward each key's confidentiality limit (§6.6). Initial and Handshake packets do not count toward a confidentiality limit, since the handshake ends long before one: the AEAD of Initial and Handshake packets permits 2²³ of them.
+//! Choosing a key compares the packet's key phase and packet number, which whoever sent it knows, and reveals nothing else. Failed packets count toward the integrity limit across all keys of the connection, and sealed 1-RTT packets toward each key's confidentiality limit (§6.6). Initial and Handshake packets do not count toward a confidentiality limit, since a handshake ends long before any AEAD's limit.
 
 use crate::TransportErrorCode;
 use crate::protection::{self, UnprotectedHeader};
@@ -39,7 +43,7 @@ const KEY_PHASE: u8 = 0x04;
 pub enum SealError {
     /// The connection has no keys at that level to send with: not yet, or no longer.
     NoKeys,
-    /// The 1-RTT key has sealed as many packets as its confidentiality limit allows, and no key update was permitted in time: the connection closes with `AEAD_LIMIT_REACHED`.
+    /// The 1-RTT key has sealed as many packets as its confidentiality limit allows, and no key update was permitted in time. No packet can be sealed with it, so the connection stops using it and answers only with stateless resets (RFC 9001 §6.6).
     LimitReached,
     /// The packet was too short to protect, needing padding, or the key refused it, as [`protection::seal`] does.
     Invalid,
@@ -158,7 +162,8 @@ pub struct Crypto<S: QuicSession> {
     one_rtt: Option<OneRtt<S::PacketKey, S::HeaderKey>>,
     /// The CRYPTO streams received at each level.
     streams: [Reassembly; 3],
-    /// The level at which the session writes handshake data, and the size it has written at each level.
+    /// The level at which the session reads handshake data, the level at which it writes, and the size it has written at each level.
+    read_level: Level,
     write_level: Level,
     written: [u64; 3],
     confirmed: bool,
@@ -176,6 +181,7 @@ impl<S: QuicSession> Crypto<S> {
             handshake: None,
             one_rtt: None,
             streams: Default::default(),
+            read_level: Level::Initial,
             write_level: Level::Initial,
             written: [0; 3],
             confirmed: false,
@@ -209,15 +215,23 @@ impl<S: QuicSession> Crypto<S> {
     ///
     /// # Errors
     ///
-    /// The code to close the connection with: `CRYPTO_BUFFER_EXCEEDED` if the frame ends more than [`CRYPTO_BUFFER_SIZE_LIMIT`] bytes past the next byte the session expects, the session's alert as a `CRYPTO_ERROR` if its handshake fails, or `PROTOCOL_VIOLATION` if it fails without one.
+    /// The code to close the connection with: `PROTOCOL_VIOLATION` if the frame is of a level before the one the session reads and carries data not received before, or data waits at the Handshake level when a server's handshake completes; `CRYPTO_BUFFER_EXCEEDED` if the frame starts after the next byte the session expects and ends more than [`CRYPTO_BUFFER_SIZE_LIMIT`] bytes past it; the session's alert as a `CRYPTO_ERROR` if its handshake fails, or `PROTOCOL_VIOLATION` if it fails without one.
     pub fn receive_crypto(
         &mut self,
         level: Level,
         offset: u64,
         data: &[u8],
     ) -> Result<(), TransportErrorCode> {
+        let stream = &mut self.streams[index(level)];
+        if index(level) < index(self.read_level) {
+            // Only a retransmission of what was received: nothing waits at an earlier level.
+            if !data.is_empty() && offset.saturating_add(data.len() as u64) > stream.delivered() {
+                return Err(TransportErrorCode::PROTOCOL_VIOLATION);
+            }
+            return Ok(());
+        }
         let session = &mut self.session;
-        self.streams[index(level)].receive(offset, data, |data| {
+        stream.receive(offset, data, |data| {
             session.read_handshake(level, data).map_err(|_| {
                 session.alert().map_or(
                     TransportErrorCode::PROTOCOL_VIOLATION,
@@ -226,39 +240,66 @@ impl<S: QuicSession> Crypto<S> {
             })
         })?;
         if self.role == Role::Server && !self.confirmed && !self.session.is_handshaking() {
+            self.read_at(Level::OneRtt)?;
             self.confirm_handshake();
         }
         Ok(())
     }
 
+    /// Moves the session to read at `level`, if no data waits at the level it read at.
+    fn read_at(&mut self, level: Level) -> Result<(), TransportErrorCode> {
+        if self.streams[index(self.read_level)].is_waiting() {
+            return Err(TransportErrorCode::PROTOCOL_VIOLATION);
+        }
+        self.read_level = level;
+        Ok(())
+    }
+
     /// Appends to `output` the handshake data the session has to send, at most one level's, and takes the keys of the level it moves to, returning the level and stream offset of what it appended, which may be nothing when only the level changed, or `None` when it had nothing to append and the level stayed. A connection calls it until it returns `None`.
-    pub fn write_handshake(&mut self, output: &mut Vec<u8>) -> Option<HandshakeData> {
+    ///
+    /// # Errors
+    ///
+    /// `PROTOCOL_VIOLATION`, to close the connection with, if the session moves on to read at a later level while data waits at its current one (RFC 9001 §4.1.3).
+    pub fn write_handshake(
+        &mut self,
+        output: &mut Vec<u8>,
+    ) -> Result<Option<HandshakeData>, TransportErrorCode> {
         let level = self.write_level;
         let start = output.len();
         let change = self.session.write_handshake(output);
         let size = (output.len() - start) as u64;
         match change {
             Some(KeyChange::Handshake(keys)) => {
+                self.read_at(Level::Handshake)?;
                 self.handshake = Some(keys);
                 self.write_level = Level::Handshake;
             }
             Some(KeyChange::OneRtt(keys)) => {
+                if self.role == Role::Client {
+                    self.read_at(Level::OneRtt)?;
+                }
                 self.one_rtt = Some(OneRtt::new(keys, self.session.next_packet_keys()));
                 self.write_level = Level::OneRtt;
             }
-            None if size == 0 => return None,
+            None if size == 0 => return Ok(None),
             None => {}
         }
         let offset = self.written[index(level)];
         self.written[index(level)] += size;
-        Some(HandshakeData { level, offset })
+        Ok(Some(HandshakeData { level, offset }))
+    }
+
+    /// Replaces the Initial keys, as a client does after a Retry, or a compatible version negotiation, with those the provider gives for the new destination connection identifier or version (RFC 9001 §5.2). Keys already discarded stay discarded.
+    pub fn replace_initial_keys(&mut self, keys: SessionKeys<S>) {
+        if self.initial.is_some() {
+            self.initial = Some(keys);
+        }
     }
 
     /// Confirms the handshake, which a client does on receiving `HANDSHAKE_DONE`, discarding the Handshake keys (RFC 9001 §4.9.2) and permitting key updates. A server's handshake confirms itself when it completes.
     pub fn confirm_handshake(&mut self) {
         self.confirmed = true;
         self.handshake = None;
-        self.streams[index(Level::Handshake)] = Reassembly::default();
     }
 
     /// Protects the packet at the start of `packet` with the keys of `level`, as [`protection::seal`] does, setting a 1-RTT packet's key phase bit first. A client's first Handshake packet discards its Initial keys. A 1-RTT packet that reaches half of its key's confidentiality limit updates the keys first, if that is permitted.
@@ -466,10 +507,9 @@ impl<S: QuicSession> Crypto<S> {
         }
     }
 
-    /// Discards the Initial keys and CRYPTO stream (RFC 9001 §4.9.1).
+    /// Discards the Initial keys (RFC 9001 §4.9.1). Their CRYPTO stream holds no memory by then: the session reads at Handshake, and nothing waited at Initial when it moved on.
     fn discard_initial(&mut self) {
         self.initial = None;
-        self.streams[index(Level::Initial)] = Reassembly::default();
     }
 
     /// Counts a packet that failed to authenticate under a key whose integrity limit is `limit`.

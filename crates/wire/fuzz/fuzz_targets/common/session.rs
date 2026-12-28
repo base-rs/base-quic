@@ -12,7 +12,7 @@ use base_quic::tls::{
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 
-/// A payload key that XORs the payload with its identifier and tags it with a sum of its identifier, the packet number, the header and the ciphertext.
+/// A payload key that XORs the payload with its identifier and tags it with a hash of its identifier, the packet number, the header and the ciphertext.
 pub struct Key(pub u64);
 
 impl Key {

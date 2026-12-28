@@ -8,7 +8,7 @@ use crate::TransportErrorCode;
 #[cfg(test)]
 mod tests;
 
-/// How far past the next byte the session expects that a CRYPTO frame may reach, in bytes; a frame reaching further closes the connection with `CRYPTO_BUFFER_EXCEEDED`. RFC 9000 §7.5 requires at least 4096 bytes.
+/// How far past the next byte the session expects that a CRYPTO frame arriving ahead of it may reach, in bytes; a frame reaching further closes the connection with `CRYPTO_BUFFER_EXCEEDED`. RFC 9000 §7.5 requires at least 4096 bytes. A frame that starts at or before that byte waits for nothing, so its size is not bounded.
 pub const CRYPTO_BUFFER_SIZE_LIMIT: usize = 16 * 1024;
 
 const WORD_BITS: usize = u64::BITS as usize;
@@ -31,7 +31,7 @@ impl Reassembly {
     ///
     /// # Errors
     ///
-    /// `CRYPTO_BUFFER_EXCEEDED` if the frame ends more than [`CRYPTO_BUFFER_SIZE_LIMIT`] bytes past the next byte expected, or the error `deliver` returns.
+    /// `CRYPTO_BUFFER_EXCEEDED` if the frame starts after the next byte expected and ends more than [`CRYPTO_BUFFER_SIZE_LIMIT`] bytes past it, or the error `deliver` returns.
     pub(super) fn receive(
         &mut self,
         offset: u64,
@@ -41,9 +41,6 @@ impl Reassembly {
         let end = offset.saturating_add(data.len() as u64);
         if end <= self.delivered || data.is_empty() {
             return Ok(());
-        }
-        if end - self.delivered > CRYPTO_BUFFER_SIZE_LIMIT as u64 {
-            return Err(TransportErrorCode::CRYPTO_BUFFER_EXCEEDED);
         }
         if offset <= self.delivered {
             let start = self.delivered;
@@ -55,6 +52,9 @@ impl Reassembly {
                 self.drain(&mut deliver)?;
             }
         } else {
+            if end - self.delivered > CRYPTO_BUFFER_SIZE_LIMIT as u64 {
+                return Err(TransportErrorCode::CRYPTO_BUFFER_EXCEEDED);
+            }
             if self.buffer.is_empty() {
                 self.buffer = vec![0; CRYPTO_BUFFER_SIZE_LIMIT];
                 self.present = vec![0; CRYPTO_BUFFER_SIZE_LIMIT / WORD_BITS];
@@ -91,9 +91,24 @@ impl Reassembly {
         Ok(())
     }
 
-    /// Clears the bits of the bytes from `start` to `end`, which a frame delivered without the window, at most [`CRYPTO_BUFFER_SIZE_LIMIT`] bytes.
+    /// The offset of the next byte the session expects: the end of the data received, unless some [`is_waiting`](Self::is_waiting).
+    #[inline]
+    pub(super) fn delivered(&self) -> u64 {
+        self.delivered
+    }
+
+    /// Whether data has arrived ahead of a gap and waits for it.
+    #[inline]
+    pub(super) fn is_waiting(&self) -> bool {
+        self.buffered_end > self.delivered
+    }
+
+    /// Clears the bits of the bytes from `start` to `end`, which a frame delivered without the window, as far as the window reaches: bytes past it were never set.
     fn release(&mut self, start: u64, end: u64) {
-        let (first, second) = split(start, (end - start) as usize);
+        let (first, second) = split(
+            start,
+            ((end - start) as usize).min(CRYPTO_BUFFER_SIZE_LIMIT),
+        );
         update(&mut self.present, first.0, first.1, false);
         update(&mut self.present, 0, second, false);
     }

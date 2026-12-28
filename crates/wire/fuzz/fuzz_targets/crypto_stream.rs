@@ -23,6 +23,8 @@ fuzz_target!(|data: &[u8]| {
         .collect();
     let mut crypto = Crypto::new(Role::Client, Session::default(), keys(1, 2));
     let levels = [Level::Initial, Level::Handshake, Level::OneRtt];
+    // Which bytes of each level's stream have been received, in frames that were not refused.
+    let mut received = [(); 3].map(|()| vec![false; STREAM_SIZE]);
     // Each record of five bytes is a frame: its level, its offset in 3-byte units (reaching past the window), and its size.
     for record in data.as_chunks::<5>().0 {
         let level = usize::from(record[0] % 3);
@@ -32,12 +34,18 @@ fuzz_target!(|data: &[u8]| {
         let delivered = crypto.session().read[level].len();
         let result =
             crypto.receive_crypto(levels[level], offset as u64, &stream[offset..offset + size]);
-        if size > 0 && offset + size > delivered + CRYPTO_BUFFER_SIZE_LIMIT {
+        if size > 0 && offset > delivered && offset + size > delivered + CRYPTO_BUFFER_SIZE_LIMIT {
             assert_eq!(result, Err(TransportErrorCode::CRYPTO_BUFFER_EXCEEDED));
-            assert_eq!(crypto.session().read[level].len(), delivered);
         } else {
             assert_eq!(result, Ok(()));
+            received[level][offset..offset + size].fill(true);
         }
+        // The session has read exactly the bytes received without a gap from the start.
+        let contiguous = received[level]
+            .iter()
+            .position(|byte| !byte)
+            .unwrap_or(STREAM_SIZE);
+        assert_eq!(crypto.session().read[level].len(), contiguous);
     }
     for read in &crypto.session().read {
         assert_eq!(read[..], stream[..read.len()]);

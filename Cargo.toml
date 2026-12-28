@@ -19,6 +19,8 @@ base-endpoint.workspace = true
 [dev-dependencies]
 # The default provider, for the RFC test vectors, the handshake tests and benchmarks; `rustls` for its ChaCha20 keys.
 base-endpoint = { workspace = true, features = ["rustls"] }
+# Certificates for the handshake tests, made as base-endpoint's tests make them, so that no private key is committed or packaged.
+rcgen = { version = "0.14.7", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [features]
 default = ["getrandom"]
