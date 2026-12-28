@@ -6,7 +6,7 @@
 //! Parsing checks everything a frame alone can show, such as ACK ranges that would fall below zero, so that the connection sees only frames whose fields are consistent; what depends on connection state, such as stream limits, is the connection's.
 
 use crate::TransportErrorCode;
-use base_quic_wire::VarInt;
+use base_quic_wire::{ConnectionId, VarInt};
 use core::{fmt, ops::RangeInclusive};
 
 /// The size of a stateless reset token, in bytes ([RFC 9000 §10.3](https://www.rfc-editor.org/rfc/rfc9000.html#section-10.3)).
@@ -17,9 +17,6 @@ pub const ACK_RANGE_COUNT_LIMIT: usize = 64;
 
 /// The size of a PATH_CHALLENGE or PATH_RESPONSE frame's data, in bytes.
 pub const PATH_DATA_SIZE: usize = 8;
-
-/// The largest connection identifier a NEW_CONNECTION_ID frame carries, in bytes.
-const CONNECTION_ID_SIZE_LIMIT: usize = 20;
 
 /// The largest value of a variable-length integer, and of a stream offset plus length.
 const VALUE_LIMIT: u64 = (1 << 62) - 1;
@@ -550,7 +547,7 @@ impl<'a> Frame<'a> {
                 let size = reader.array::<1>()?[0];
                 if retire_prior_to > sequence
                     || size == 0
-                    || usize::from(size) > CONNECTION_ID_SIZE_LIMIT
+                    || usize::from(size) > ConnectionId::SIZE_LIMIT
                 {
                     return Err(FrameErrorKind::Malformed);
                 }

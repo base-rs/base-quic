@@ -48,6 +48,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "transport_parameters"
+path = "fuzz_targets/transport_parameters.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "var_int"
 path = "fuzz_targets/var_int.rs"
 test = false
