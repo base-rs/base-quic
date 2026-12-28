@@ -22,6 +22,9 @@ const TIMED_NONCE_SIZE: usize = 8;
 /// The bits of a time-prefixed nonce that hold the tick, in seconds: 136 years.
 const TICK_BITS: u32 = 32;
 
+/// The furthest ahead of the wall clock a tick may start for a generator to wait for it: a generator's first tick starts within a second of the clock, as does a tick renewed within its second, so a tick further ahead means the clock stepped back. It is also how much older than the reading a tick was chosen from a reading may be and still be taken as one that arrived late rather than as a step back.
+const WAIT_LIMIT: Duration = Duration::from_secs(1);
+
 /// Issues a server's routable identifiers under one configuration, never repeating a nonce.
 ///
 /// Nonces are the successive values of a counter put through a permutation keyed at random, so that none is related to another in a way an observer could use, as QUIC-LB recommends against the four-pass scheme's distinguishing attacks ([§8.7](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-8.7)). Within one generator each is used once, as QUIC-LB requires ([§8.6](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-8.6)), so an endpoint need not check identifiers for collisions. An endpoint keeps one generator for each configuration it issues under, which its workers share behind a lock, since issuing takes `&mut self`.
@@ -34,7 +37,9 @@ const TICK_BITS: u32 = 32;
 ///
 /// That guarantee holds only for instances that follow one another. At most one generator may be live for a server identifier and key, across every process and host, and each must be made after its predecessor has stopped issuing, from a wall clock that does not go back, including when the server identifier moves to another host. Generators that are live at the same time can share a tick, as workers started together, or an instance draining while its replacement starts, can: two that issue `n₁` and `n₂` identifiers in a shared tick repeat about `n₁ n₂ / 2^31` nonces at 8 bytes, which for an hour each at 10⁵ identifiers a second is about 60 million. Workers therefore share one generator, and instances that overlap, including a replacement started before its predecessor finishes draining, need different server identifiers.
 ///
-/// A generator refuses a clock before the epoch, as on a host that started without a real-time clock. A clock that steps back below a generator's tick stops it issuing for up to the step, until the clock again reaches the tick's start: start endpoints after the clock is synchronised, or replace a stalled generator with one under another server identifier. If a clock steps back onto a tick an earlier instance used, the random permutation keys still keep the instances' nonces apart except by chance, at the rate above.
+/// [`new`](Self::new) refuses a clock before the epoch, as on a host that started without a real-time clock. A clock that steps back, as after a virtual machine is restored or the time is stepped, does not stop a generator issuing. It waits only while its tick starts at most a second ahead of the clock and has not been issued on, and otherwise keeps issuing on its tick and the ones after it, which only go up, so that its own nonces never repeat, reporting in [`clock_behind`](Self::clock_behind) the identifiers it issued while the clock read more than a second before their tick's start. Across instances a step back keeps nonces apart only by chance, at the rate above: an instance made on a clock that stepped back can take a tick an earlier instance used, or one this generator issued on ahead of the clock. Start endpoints after the clock is synchronised.
+///
+/// A generator cannot tell a reading that arrived late from a clock that stepped back. Readings up to a second older than the one its current tick was chosen from are taken as late, and keep it waiting for that tick; older ones are taken as a step back. Workers sharing a generator should read the clock while holding it, so that readings arrive in order.
 ///
 /// [`EPOCH`](Self::EPOCH), the tick's width, the mask and the layout of the nonce are a contract between versions of this crate issuing under one server identifier and key, since an upgrade is a restart: a change to any of them needs a new key.
 ///
@@ -73,7 +78,7 @@ impl ConnectionIdGenerator {
         let nonces = if encrypted && nonce_size >= TIMED_NONCE_SIZE {
             let seconds = seconds_since_epoch(time).ok_or(GeneratorError::Clock)?;
             let bits = (8 * nonce_size as u32 - 1 - TICK_BITS).min(63);
-            NonceSequence::timed(random_key(random), bits, seconds + 1, TICK_BITS)
+            NonceSequence::timed(random_key(random), bits, seconds + 1, TICK_BITS, time)
         } else {
             NonceSequence::new(random_key(random), 8 * nonce_size.min(8) as u32 - 1)
         };
@@ -99,11 +104,16 @@ impl ConnectionIdGenerator {
         self.nonces.remaining(time)
     }
 
-    /// Issues an identifier at the wall-clock `time` since the Unix epoch, which must be the clock's current reading and never a later time such as a [`NotBefore`](IssueError::NotBefore) value: a nonce issued ahead of the clock lets an instance started after this one, within that second, share its tick. The identifier has `server_use` after the nonce; the first octet's random bits, and any nonce bytes the count and tick leave, come from `random`.
+    /// The identifiers issued while the wall clock read more than a second before their tick's start, as after the clock stepped back, since the generator was made, for an endpoint to count and log.
+    pub fn clock_behind(&self) -> ClockBehind {
+        self.nonces.behind
+    }
+
+    /// Issues an identifier at the wall-clock `time` since the Unix epoch, which must be the clock's current reading, read while holding the generator, and never a later time such as a [`NotBefore`](IssueError::NotBefore) value: a nonce issued ahead of the clock lets an instance started after this one, within that second, share its tick. The identifier has `server_use` after the nonce; the first octet's random bits, and any nonce bytes the count and tick leave, come from `random`.
     ///
     /// # Errors
     ///
-    /// - [`IssueError::NotBefore`] until the generator's tick begins: just after it starts, after its tick's counts run out before the clock reaches the next, or, for up to the step, when the clock steps back.
+    /// - [`IssueError::NotBefore`] while the generator's tick starts at most a second ahead of the clock and has not been issued on: just after it starts, or after its tick's counts run out before the clock reaches the next; or of a reading up to a second older than the one the tick was chosen from. A tick further ahead, after the clock stepped back, is issued on, and counted in [`clock_behind`](Self::clock_behind).
     /// - [`IssueError::Exhausted`] once every nonce is used.
     /// - [`IssueError::ServerUseSize`] if `server_use` is not the configuration's size.
     pub fn issue(
@@ -138,8 +148,19 @@ impl fmt::Debug for ConnectionIdGenerator {
             .field("tick", &self.nonces.ticks.map(|ticks| ticks.tick))
             // Within the current tick, for nonces with one.
             .field("count", &self.nonces.next)
+            .field("clock_behind", &self.nonces.behind)
             .finish()
     }
+}
+
+/// The identifiers a generator issued while the wall clock read more than a second before their tick's start.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub struct ClockBehind {
+    /// The count of identifiers issued so.
+    pub count: u64,
+    /// The furthest the clock read before the start of the tick an identifier was issued on.
+    pub largest: Duration,
 }
 
 /// What is left of a generator's nonces.
@@ -226,6 +247,9 @@ struct NonceSequence {
     bits: u32,
     next: u64,
     ticks: Option<Ticks>,
+    /// The wall-clock reading the current tick was chosen from, at creation or renewal.
+    chosen_at: Duration,
+    behind: ClockBehind,
 }
 
 /// The tick of a time-prefixed sequence: whole seconds since the epoch, in `bits` bits of the nonce.
@@ -243,16 +267,19 @@ impl NonceSequence {
             bits,
             next: 0,
             ticks: None,
+            chosen_at: Duration::ZERO,
+            behind: ClockBehind::default(),
         }
     }
 
     /// A sequence of `2^bits` nonces a tick, from `tick`, which takes `tick_bits` bits of the nonce; `bits` is at most the count's share of the nonce.
-    fn timed(key: [u8; 16], bits: u32, tick: u64, tick_bits: u32) -> Self {
+    fn timed(key: [u8; 16], bits: u32, tick: u64, tick_bits: u32, chosen_at: Duration) -> Self {
         Self {
             ticks: Some(Ticks {
                 tick,
                 bits: tick_bits,
             }),
+            chosen_at,
             ..Self::new(key, bits)
         }
     }
@@ -293,6 +320,9 @@ impl NonceSequence {
         if self.next >> self.bits != 0 {
             // A new tick, with a new key, so that a tick the clock repeats is still kept apart by chance.
             let now = seconds_since_epoch(time).unwrap_or(0);
+            // The old tick's start is a reading at least as late as the generator has had, unless the clock stepped back, which a late reading must not lose.
+            self.chosen_at =
+                time.max(ConnectionIdGenerator::EPOCH + Duration::from_secs(ticks.tick));
             ticks.tick = now.max(ticks.tick + 1);
             self.aes = Aes128::new(&random_key(random).into());
             self.next = 0;
@@ -300,11 +330,46 @@ impl NonceSequence {
         if ticks.tick >> ticks.bits != 0 {
             return Err(IssueError::Exhausted);
         }
+        let ticks = *ticks;
         let start = ConnectionIdGenerator::EPOCH + Duration::from_secs(ticks.tick);
         if time < start {
-            return Err(IssueError::NotBefore(start));
+            return self.next_ahead(nonce, ticks, start, time, random);
         }
-        let ticks = *ticks;
+        self.write(nonce, ticks, random);
+        Ok(())
+    }
+
+    /// [`next`](Self::next) for a tick that starts after the wall-clock `time`, which waits only for a tick that has not been issued on, unless `time` is more than a second older than the reading the tick was chosen from. Waiting for it keeps an instance made in the same second off the tick. A tick already issued on is exposed already, so issuing more on it changes nothing. A tick further ahead means the clock stepped back, which already leaves instances apart only by chance, and waiting would stop the server issuing for as long as the step, so the nonce is written, and counted if the clock reads more than a second before the tick's start. Kept out of line, and returning rather than rejoining `next`, so that the usual path is as it would be without it.
+    #[cold]
+    #[inline(never)]
+    fn next_ahead(
+        &mut self,
+        nonce: &mut [u8],
+        ticks: Ticks,
+        start: Duration,
+        time: Duration,
+        random: &mut impl RandomSource,
+    ) -> Result<(), IssueError> {
+        if self.next == 0 {
+            // A tick not issued on was chosen, at creation or at a renewal that could not issue on it, from a reading less than a second before its start.
+            debug_assert!(start - WAIT_LIMIT <= self.chosen_at && self.chosen_at < start);
+            // So a reading up to a second older than that one, which arrived late, as when a worker reads the clock before taking the generator's lock, leaves the tick within a second, and one older still means the clock stepped back.
+            if time.saturating_add(WAIT_LIMIT) >= self.chosen_at {
+                return Err(IssueError::NotBefore(start));
+            }
+        }
+        let behind = start - time;
+        if behind > WAIT_LIMIT {
+            self.behind.count += 1;
+            self.behind.largest = self.behind.largest.max(behind);
+        }
+        self.write(nonce, ticks, random);
+        Ok(())
+    }
+
+    /// Writes the next nonce of `ticks`.
+    #[inline(always)]
+    fn write(&mut self, nonce: &mut [u8], ticks: Ticks, random: &mut impl RandomSource) {
         let value = self.permute(self.next);
         self.next += 1;
         let head_bits = (8 * nonce.len() as u32).min(1 + ticks.bits + 63);
@@ -315,7 +380,6 @@ impl NonceSequence {
         let (written, rest) = nonce.split_at_mut(head_bits as usize / 8);
         written.copy_from_slice(&head[16 - written.len()..]);
         random.fill(rest);
-        Ok(())
     }
 
     /// An unbalanced Feistel network over `bits` bits, each round XORing one part with an AES-derived function of the other, which makes it a bijection.

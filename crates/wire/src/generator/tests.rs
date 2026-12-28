@@ -2,8 +2,8 @@
 // Copyright, 2026, by Samuel Williams.
 
 use super::{
-    ConnectionIdGenerator, GeneratorError, IssueError, NonceSequence, Remaining, TICK_BITS, mix,
-    random_key,
+    ClockBehind, ConnectionIdGenerator, GeneratorError, IssueError, NonceSequence, Remaining,
+    TICK_BITS, mix, random_key,
 };
 use crate::{
     Codepoint, ConnectionId, ConnectionIdCodec, ConnectionIdCodecs, RoutingConfiguration, ServerId,
@@ -319,19 +319,20 @@ fn instances_on_one_tick_collide_only_at_the_random_rate() {
     let mut random = Sequence(0xdead_beef_cafe_f00d);
     let mut collisions = 0u32;
     for _ in 0..TRIALS {
-        let issue = |random: &mut Sequence| {
+        // The first instance's clock stepped back 100 s, so that it issues ahead of the clock on the tick the second then takes.
+        let issue = |random: &mut Sequence, early: Duration| {
             let (mut generator, start) = started(&codec, server_id, at(500, 0), random);
             // The count is cut, and the key is the one the generator drew.
             generator.nonces.bits = BITS;
             (0..ISSUED)
                 .map(|_| {
-                    let identifier = generator.issue(&[], start, random).unwrap();
+                    let identifier = generator.issue(&[], start - early, random).unwrap();
                     codec.decode(&identifier).unwrap().nonce().to_vec()
                 })
                 .collect::<BTreeSet<Vec<u8>>>()
         };
-        let first = issue(&mut random);
-        let second = issue(&mut random);
+        let first = issue(&mut random, Duration::from_secs(100));
+        let second = issue(&mut random, Duration::ZERO);
         collisions += first.intersection(&second).count() as u32;
     }
     // The expectation is 64 × 64 / 4096 = 1 a trial; over 400 trials the mean's standard deviation is 0.05.
@@ -349,7 +350,7 @@ fn renews_its_tick_when_the_count_runs_out() {
     let server_id = ServerId::new(&[7, 8, 9]).unwrap();
     let mut random = Sequence(21);
     let (mut generator, start) = started(&codec, server_id, at(40, 0), &mut random);
-    generator.nonces = NonceSequence::timed(random_key(&mut random), 4, 41, TICK_BITS);
+    generator.nonces = NonceSequence::timed(random_key(&mut random), 4, 41, TICK_BITS, at(40, 0));
     let mut seen = BTreeSet::new();
     let mut counts = Vec::new();
     let mut issue = |generator: &mut ConnectionIdGenerator, time, random: &mut Sequence| {
@@ -375,12 +376,28 @@ fn renews_its_tick_when_the_count_runs_out() {
     for _ in 0..16 {
         assert_eq!(issue(&mut generator, at(45, 200), &mut random), Ok(45));
     }
-    // A clock stepped back below the tick, or even the epoch, waits for the tick after the last.
+    // The tick after the last, within a second of the clock, is waited for.
     assert_eq!(
-        issue(&mut generator, EPOCH - Duration::from_secs(1), &mut random),
+        issue(&mut generator, at(45, 900), &mut random),
         Err(IssueError::NotBefore(at(46, 0)))
     );
     assert_eq!(issue(&mut generator, at(46, 0), &mut random), Ok(46));
+    assert_eq!(generator.clock_behind(), ClockBehind::default());
+    // A clock stepped back below the epoch is issued on, on the tick after the last.
+    for _ in 0..15 {
+        assert_eq!(issue(&mut generator, at(46, 0), &mut random), Ok(46));
+    }
+    assert_eq!(
+        issue(&mut generator, EPOCH - Duration::from_secs(1), &mut random),
+        Ok(47)
+    );
+    assert_eq!(
+        generator.clock_behind(),
+        ClockBehind {
+            count: 1,
+            largest: Duration::from_secs(48)
+        }
+    );
     // Each full tick permutes its counts in another order, under its own key; two orders of 16 agree by chance once in 16!.
     let orders: Vec<&[u32]> = counts.chunks(16).take(3).collect();
     for order in &orders {
@@ -406,7 +423,7 @@ fn time_prefixed_nonces_keep_their_layout() {
     assert_eq!(time, Duration::from_secs(1_767_225_600 + 0x0123_4567));
     let mut issued = Vec::new();
     for (size, bits) in [(8, 31), (12, 63), (16, 63)] {
-        let mut sequence = NonceSequence::timed([0x24; 16], bits, tick, TICK_BITS);
+        let mut sequence = NonceSequence::timed([0x24; 16], bits, tick, TICK_BITS, time);
         let mut random = Sequence(1);
         for _ in 0..2 {
             let mut nonce = [0u8; 16];
@@ -453,7 +470,8 @@ fn ticks_run_out() {
         generator.remaining(start),
         Remaining::Time(Duration::from_secs(1))
     );
-    generator.nonces = NonceSequence::timed(random_key(&mut random), 2, (1 << 32) - 1, TICK_BITS);
+    generator.nonces =
+        NonceSequence::timed(random_key(&mut random), 2, (1 << 32) - 1, TICK_BITS, start);
     for _ in 0..4 {
         generator.issue(&[], start, &mut random).unwrap();
     }
@@ -529,7 +547,7 @@ fn the_masked_tick_passes_the_left_half_collision_statistic() {
     });
     let masked = statistic(&mut random, &mut |generator, tick, random| {
         if tick == 0 && generator.nonces.ticks.is_none() {
-            generator.nonces = NonceSequence::timed(random_key(random), 15, TICK, 16);
+            generator.nonces = NonceSequence::timed(random_key(random), 15, TICK, 16, at(TICK, 0));
         }
         generator.issue(&[], at(TICK | tick, 0), random).unwrap()
     });
@@ -603,5 +621,155 @@ fn instances_collide_at_the_random_permutation_rate() {
     assert!(
         (0.75..1.25).contains(&mean),
         "mean collisions a trial {mean}"
+    );
+}
+
+/// A clock stepped back hours, as after a virtual machine is restored, does not stop a generator issuing: it keeps issuing on its tick, renewing to the tick after the last as counts run out, so that its own nonces never repeat, and reports how far behind the clock read. Once the clock passes its tick, nothing more is reported.
+#[test]
+fn a_clock_stepped_back_hours_keeps_issuing() {
+    let codec = codec(3, 8, 0, KEY);
+    let server_id = ServerId::new(&[7, 8, 9]).unwrap();
+    let mut random = Sequence(31);
+    let (mut generator, start) = started(&codec, server_id, at(20_000, 500), &mut random);
+    assert_eq!(start, at(20_001, 0));
+    // Few counts a tick, so that the step spans renewals.
+    generator.nonces.bits = 4;
+    let mut seen = BTreeSet::new();
+    let mut issue = |generator: &mut ConnectionIdGenerator, time, random: &mut Sequence| {
+        let identifier = generator.issue(&[], time, random)?;
+        let nonce = codec.decode(&identifier).unwrap().nonce().to_vec();
+        assert!(seen.insert(nonce.clone()), "a nonce repeats");
+        Ok::<u64, IssueError>(tick_of(&nonce, TICK_BITS))
+    };
+    for _ in 0..8 {
+        assert_eq!(
+            issue(&mut generator, at(20_001, 200), &mut random),
+            Ok(20_001)
+        );
+    }
+    // A tick already issued on is issued on whatever the clock reads, and a reading up to a second before its start is not reported.
+    for time in [at(20_000, 600), at(20_000, 0)] {
+        assert_eq!(issue(&mut generator, time, &mut random), Ok(20_001));
+    }
+    assert_eq!(generator.clock_behind(), ClockBehind::default());
+    // Three hours back: 200 identifiers on ticks 20,001 to 20,013, none repeated.
+    let stepped = at(20_001 - 3 * 3600, 200);
+    let ticks: Vec<u64> = (0..197)
+        .map(|_| issue(&mut generator, stepped, &mut random).unwrap())
+        .collect();
+    assert!(ticks.is_sorted());
+    assert_eq!((ticks[0], ticks[196]), (20_001, 20_013));
+    let largest = at(20_013, 0) - stepped;
+    assert_eq!(
+        generator.clock_behind(),
+        ClockBehind {
+            count: 197,
+            largest
+        }
+    );
+    // The largest step is kept when a smaller one follows.
+    assert_eq!(
+        issue(&mut generator, at(20_013 - 3600, 0), &mut random),
+        Ok(20_013)
+    );
+    assert_eq!(
+        generator.clock_behind(),
+        ClockBehind {
+            count: 198,
+            largest
+        }
+    );
+    // Once the clock is past the tick again, identifiers are issued as before, and none is reported.
+    assert_eq!(
+        issue(&mut generator, at(20_014, 100), &mut random),
+        Ok(20_014)
+    );
+    assert_eq!(generator.clock_behind().count, 198);
+}
+
+/// A tick not yet issued on is waited for while it starts at most a second after the latest reading the generator trusts: a reading up to a second older than the one the tick was chosen from arrived late, as one a worker took before the generator's lock, while an older one means the clock stepped back, and is issued on.
+#[test]
+fn a_late_reading_waits_and_a_step_back_issues() {
+    let codec = codec(3, 8, 0, KEY);
+    let server_id = ServerId::new(&[7, 8, 9]).unwrap();
+    let mut random = Sequence(41);
+    let tick =
+        |identifier: ConnectionId| tick_of(codec.decode(&identifier).unwrap().nonce(), TICK_BITS);
+    // Made at 100.3 s, on tick 101: a reading of 99.9 s arrived late, and a successor made at 100.5 s would take tick 101 too.
+    let (mut generator, start) = started(&codec, server_id, at(100, 300), &mut random);
+    assert_eq!(start, at(101, 0));
+    for late in [at(99, 900), at(99, 300)] {
+        assert_eq!(
+            generator.issue(&[], late, &mut random),
+            Err(IssueError::NotBefore(start)),
+            "{late:?}"
+        );
+    }
+    assert_eq!(generator.clock_behind(), ClockBehind::default());
+    // More than a second older is a step back, issued on ahead of the clock.
+    let stepped = at(99, 299);
+    assert_eq!(
+        tick(generator.issue(&[], stepped, &mut random).unwrap()),
+        101
+    );
+    assert_eq!(
+        generator.clock_behind(),
+        ClockBehind {
+            count: 1,
+            largest: start - stepped
+        }
+    );
+    // A tick renewed within its second is waited for from the reading it was renewed at: one 0.95 s older arrived late, even though it is 1.05 s before the tick.
+    let (mut generator, start) = started(&codec, server_id, at(40, 0), &mut random);
+    generator.nonces = NonceSequence::timed(random_key(&mut random), 0, 41, TICK_BITS, at(40, 0));
+    assert_eq!(tick(generator.issue(&[], start, &mut random).unwrap()), 41);
+    let renewed = at(42, 0);
+    assert_eq!(
+        generator.issue(&[], at(41, 900), &mut random),
+        Err(IssueError::NotBefore(renewed))
+    );
+    assert_eq!(
+        generator.issue(&[], at(40, 950), &mut random),
+        Err(IssueError::NotBefore(renewed))
+    );
+    assert_eq!(generator.clock_behind(), ClockBehind::default());
+    // One more than a second older than the renewal reading is a step back, though less than a second before the old tick's start.
+    assert_eq!(
+        tick(generator.issue(&[], at(40, 850), &mut random).unwrap()),
+        42
+    );
+    assert_eq!(
+        generator.clock_behind(),
+        ClockBehind {
+            count: 1,
+            largest: Duration::from_millis(1150)
+        }
+    );
+    // A late reading that itself renews the tick still waits: the old tick's start, 41 s, is a reading the generator has had.
+    let (mut generator, _) = started(&codec, server_id, at(40, 0), &mut random);
+    generator.nonces = NonceSequence::timed(random_key(&mut random), 0, 41, TICK_BITS, at(40, 0));
+    assert_eq!(
+        tick(generator.issue(&[], at(41, 50), &mut random).unwrap()),
+        41
+    );
+    assert_eq!(
+        generator.issue(&[], at(40, 700), &mut random),
+        Err(IssueError::NotBefore(at(42, 0)))
+    );
+    assert_eq!(generator.clock_behind(), ClockBehind::default());
+    // A tick renewed on a reading more than a second before the old tick's start is renewed behind the clock, and issued on 2.1 s ahead of it: only a tick within a second waits.
+    let (mut generator, start) = started(&codec, server_id, at(40, 0), &mut random);
+    generator.nonces = NonceSequence::timed(random_key(&mut random), 0, 41, TICK_BITS, at(40, 0));
+    assert_eq!(tick(generator.issue(&[], start, &mut random).unwrap()), 41);
+    assert_eq!(
+        tick(generator.issue(&[], at(39, 900), &mut random).unwrap()),
+        42
+    );
+    assert_eq!(
+        generator.clock_behind(),
+        ClockBehind {
+            count: 1,
+            largest: Duration::from_millis(2100)
+        }
     );
 }

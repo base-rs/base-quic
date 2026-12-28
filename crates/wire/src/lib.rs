@@ -90,7 +90,7 @@ mod version;
 mod version_negotiation;
 
 pub use connection_id::{ConnectionId, ConnectionIdSizeError};
-pub use generator::{ConnectionIdGenerator, GeneratorError, IssueError, Remaining};
+pub use generator::{ClockBehind, ConnectionIdGenerator, GeneratorError, IssueError, Remaining};
 pub use header::{
     Header, HeaderError, LongHeader, LongPacketType, MINIMUM_INITIAL_DATAGRAM_SIZE, ShortHeader,
 };
