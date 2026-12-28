@@ -17,13 +17,17 @@ base-quic-wire = { version = "0.0.0", path = "crates/wire", default-features = f
 base-endpoint.workspace = true
 
 [dev-dependencies]
-# The default provider, for the RFC test vectors and benchmarks; `rustls` for its ChaCha20 keys.
+# The default provider, for the RFC test vectors, the handshake tests and benchmarks; `rustls` for its ChaCha20 keys.
 base-endpoint = { workspace = true, features = ["rustls"] }
 
 [features]
 default = ["getrandom"]
 # The operating system's random source, as `wire::SystemRandom`.
 getrandom = ["base-quic-wire/getrandom"]
+
+[[bench]]
+name = "crypto"
+harness = false
 
 [[bench]]
 name = "protection"
