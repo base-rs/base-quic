@@ -48,6 +48,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "protection"
+path = "fuzz_targets/protection.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "routing"
 path = "fuzz_targets/routing.rs"
 test = false

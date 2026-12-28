@@ -66,7 +66,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.92.0
       - run: cargo test --locked --workspace --all-features --exclude base-quic-bake
 
-  # base-quic-wire is no_std without alloc, so that routers and endpoints on any target share it.
+  # base-quic-wire is no_std without alloc, so that routers and endpoints on any target share it. base-quic uses std, as base-endpoint's TLS interface does.
   no-std:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -78,8 +78,8 @@ jobs:
           components: clippy
           # The `aes` crate's hardware backend does not build for this soft-float target (LLVM cannot generate its code; rust-lang/rust#117938), so its software backend is selected, as the crate's readme asks of such targets.
           rustflags: -D warnings --cfg aes_backend="soft"
-      - run: cargo build --locked -p base-quic-wire -p base-quic --no-default-features --target x86_64-unknown-none
-      - run: cargo clippy --locked -p base-quic-wire -p base-quic --no-default-features --target x86_64-unknown-none -- -D warnings
+      - run: cargo build --locked -p base-quic-wire --no-default-features --target x86_64-unknown-none
+      - run: cargo clippy --locked -p base-quic-wire --no-default-features --target x86_64-unknown-none -- -D warnings
 
   # Each parser's fuzz target runs briefly on every change; longer runs are local. The fuzz lockfile is checked by the test job, since cargo-fuzz has no `--locked`.
   fuzz:
@@ -88,7 +88,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [frame, frame_encode, header, long_packet, packet_number, routing, transport_parameters, var_int, version_negotiation]
+        target: [frame, frame_encode, header, long_packet, packet_number, protection, routing, transport_parameters, var_int, version_negotiation]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
