@@ -416,3 +416,41 @@ fn versions_map_to_the_providers() {
     assert_eq!(tls_version(Version(0xff00_001d)), None);
     assert_eq!(tls_version(Version(0)), None);
 }
+
+/// A header key whose mask is fixed, with every bit a provider may set.
+struct FixedMask;
+
+impl HeaderKey for FixedMask {
+    fn mask(&self, _: &[u8; crate::tls::SAMPLE_SIZE]) -> [u8; 5] {
+        [0x1f, 0xa1, 0xb2, 0xc3, 0xd4]
+    }
+}
+
+/// Removing header protection changes exactly the bits RFC 9001 §5.4.1 names, and no others: the four low bits of a long header's first octet, the five low bits of a short one's, and as many packet number bytes as the unprotected first octet states.
+#[test]
+fn header_protection_masks_exactly_the_bits_it_should() {
+    const OFFSET: usize = 5;
+    for (form, bits) in [(0xc0, 0x0f), (0x40, 0x1f)] {
+        for size in 1..=4 {
+            let mut packet: Vec<u8> = (0..OFFSET + PROTECTED_SIZE_LOWER_LIMIT)
+                .map(|index| index as u8 ^ 0x5a)
+                .collect();
+            // Protected, the size bits are the unprotected ones masked by the mask's two lowest bits.
+            packet[0] = form | ((size as u8 - 1) ^ 0x03);
+            let mut expected = packet.clone();
+            expected[0] ^= 0x1f & bits;
+            for (byte, mask) in expected[OFFSET..OFFSET + size]
+                .iter_mut()
+                .zip([0xa1, 0xb2, 0xc3, 0xd4])
+            {
+                *byte ^= mask;
+            }
+            let header = remove_header_protection(&FixedMask, None, OFFSET, &mut packet).unwrap();
+            assert_eq!(packet, expected, "{form:#x} {size}");
+            assert_eq!(
+                (header.first_octet(), header.size()),
+                (expected[0], OFFSET + size)
+            );
+        }
+    }
+}

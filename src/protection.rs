@@ -7,7 +7,7 @@
 //!
 //! A receiver bounds each packet in its datagram, as [`LongPacket`](crate::wire::LongPacket) does for long headers, and calls [`remove_header_protection`], which gives the first octet, the packet number and the header's size. With them it chooses the packet key, by the key phase of a short header, and calls [`open`], which authenticates and decrypts the payload in place.
 //!
-//! The first octet's reserved bits are only meaningful once a packet authenticates: a receiver checks them after [`open`] succeeds ([RFC 9000 §17.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2)). So that timing reveals nothing about the packet number, a receiver also rejects a duplicate packet number only after opening the packet ([RFC 9001 §9.5](https://www.rfc-editor.org/rfc/rfc9001.html#section-9.5)), and these functions take the same time whatever the packet number's size.
+//! The first octet's reserved bits are only meaningful once a packet authenticates: a receiver checks them after [`open`] succeeds ([RFC 9000 §17.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2)). So that timing reveals nothing about the packet number, a receiver also rejects a duplicate packet number only after opening the packet ([RFC 9001 §9.5](https://www.rfc-editor.org/rfc/rfc9001.html#section-9.5)), and these functions mask, unmask and write a packet number in the same time whatever its size or value; recovering its full value then compares it with the largest received.
 //!
 //! The Initial keys come from the provider's `initial_keys`, for the version that [`tls_version`] maps.
 
@@ -62,7 +62,7 @@ impl UnprotectedHeader {
     }
 }
 
-/// Protects the packet at the start of `packet`, whose packet number, of the size its first octet states, starts at `packet_number_offset`: writes `packet_number` there, seals the payload after it in place, whose last [`TAG_SIZE`] bytes receive the tag, and masks the header.
+/// Protects the packet at the start of `packet`, whose packet number, of the size its first octet states, starts at `packet_number_offset`: writes the low bytes of `packet_number` there, as many as that size, which the sender chose with [`PacketNumber::encoded_size`], seals the payload after it in place, whose last [`TAG_SIZE`] bytes receive the tag, and masks the header.
 ///
 /// # Errors
 ///
@@ -76,8 +76,7 @@ pub fn seal<P: PacketKey, H: HeaderKey>(
     let sample_at = sample_offset(packet_number_offset, packet.len())?;
     let size = packet_number_size(packet[0]);
     let header_size = packet_number_offset + size;
-    packet[packet_number_offset..header_size]
-        .copy_from_slice(&packet_number.value().to_be_bytes()[8 - size..]);
+    write_packet_number(packet, packet_number_offset, size, packet_number);
     let (header, payload) = packet.split_at_mut(header_size);
     keys.packet
         .seal_in_place(packet_number.value(), header, payload)?;
@@ -157,6 +156,17 @@ fn packet_number_size(first_octet: u8) -> usize {
 #[inline]
 fn first_octet_bits(first_octet: u8) -> u8 {
     if first_octet & 0x80 != 0 { 0x0f } else { 0x1f }
+}
+
+/// Writes the low `size` bytes of `packet_number` at `at` as a four-byte word, keeping the bytes after them, so that its time does not depend on `size`, as a copy of `size` bytes would; the sample's position guarantees that four bytes follow `at`.
+#[inline]
+fn write_packet_number(packet: &mut [u8], at: usize, size: usize, packet_number: PacketNumber) {
+    let bytes: &mut [u8; 4] = (&mut packet[at..at + 4])
+        .try_into()
+        .expect("the range is four bytes");
+    let shift = 32 - 8 * size;
+    let kept = u32::from_be_bytes(*bytes) & !(u32::MAX << shift);
+    *bytes = (kept | (packet_number.value() as u32) << shift).to_be_bytes();
 }
 
 /// Applies `mask` to the `size`-byte packet number at `at`, returning its value after masking. It masks four bytes, leaving those after the packet number as they were, so that its time does not depend on `size`; the sample's position guarantees that four bytes follow `at`.

@@ -13,12 +13,12 @@ include = ["src/**", "design/**", "/Cargo.toml", "/readme.md", "/license.md"]
 
 [dependencies]
 base-quic-wire = { version = "0.0.0", path = "crates/wire", default-features = false }
-# QUIC's provider-neutral TLS interface, `tls::quic`, without a TLS implementation: base-endpoint has no default features. From git until a release of base-endpoint includes it.
-base-endpoint = { git = "https://github.com/base-rs/base-endpoint", rev = "7f93a773b84a3b75e72fbb6acba3a085e3e1fdda" }
+# QUIC's provider-neutral TLS interface, `tls::quic`, without a TLS implementation: base-endpoint has no default features.
+base-endpoint.workspace = true
 
 [dev-dependencies]
 # The default provider, for the RFC test vectors and benchmarks; `rustls` for its ChaCha20 keys.
-base-endpoint = { git = "https://github.com/base-rs/base-endpoint", rev = "7f93a773b84a3b75e72fbb6acba3a085e3e1fdda", features = ["rustls"] }
+base-endpoint = { workspace = true, features = ["rustls"] }
 
 [features]
 default = ["getrandom"]
@@ -33,6 +33,10 @@ harness = false
 members = ["crates/wire", "bake"]
 exclude = ["crates/wire/fuzz"]
 resolver = "3"
+
+[workspace.dependencies]
+# From git until a release of base-endpoint includes `tls::quic`; base-quic cannot be packaged until then, since crates.io's 0.8.0 lacks it.
+base-endpoint = { git = "https://github.com/base-rs/base-endpoint", rev = "7f93a773b84a3b75e72fbb6acba3a085e3e1fdda" }
 
 # Tests run optimised at level 1: the statistical tests of identifier generators issue millions of identifiers, about six times faster than unoptimised.
 [profile.test]
