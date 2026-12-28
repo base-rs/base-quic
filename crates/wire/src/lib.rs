@@ -31,20 +31,16 @@
 //!
 //! ```
 //! # #[cfg(feature = "getrandom")] {
-//! use base_quic_wire::{Codepoint, ConnectionIdCodec, ConnectionIdCodecs, ConnectionIdGenerator, Header, RoutingConfiguration, ServerId, ServerIdProtection, SystemRandom};
+//! use base_quic_wire::{Codepoint, ConnectionIdCodec, ConnectionIdCodecs, ConnectionIdGenerator, Header, IssueError, RoutingConfiguration, ServerId, SystemRandom};
 //!
-//! let configuration = RoutingConfiguration {
-//!     codepoint: Codepoint::new(0).unwrap(),
-//!     server_id_size: 3,
-//!     nonce_size: 5,
-//!     server_use_size: 0,
-//!     self_described_size: false,
-//!     protection: ServerIdProtection::Encrypted([0x5c; 16]),
-//! };
+//! let configuration = RoutingConfiguration::encrypted(Codepoint::new(0).unwrap(), [0x5c; 16]);
 //! let server_id = ServerId::new(&[1, 2, 3]).unwrap();
 //! let codec = ConnectionIdCodec::new(configuration).unwrap();
-//! let mut generator = ConnectionIdGenerator::new(codec.clone(), server_id, &mut SystemRandom).unwrap();
-//! let identifier = generator.issue(&[], &mut SystemRandom).unwrap();
+//! let started = std::time::UNIX_EPOCH.elapsed().unwrap();
+//! let mut generator = ConnectionIdGenerator::new(codec.clone(), server_id, started, &mut SystemRandom).unwrap();
+//! // A generator issues from the next second, so that it never shares one with an instance before it.
+//! let Err(IssueError::NotBefore(time)) = generator.issue(&[], started, &mut SystemRandom) else { unreachable!("the generator's tick has not begun") };
+//! let identifier = generator.issue(&[], time, &mut SystemRandom).unwrap();
 //!
 //! let mut codecs = ConnectionIdCodecs::new();
 //! codecs.insert(codec);
@@ -85,7 +81,7 @@ mod version;
 mod version_negotiation;
 
 pub use connection_id::{ConnectionId, ConnectionIdSizeError};
-pub use generator::{ConnectionIdGenerator, IssueError};
+pub use generator::{ConnectionIdGenerator, GeneratorError, IssueError, Remaining};
 pub use header::{
     Header, HeaderError, LongHeader, LongPacketType, MINIMUM_INITIAL_DATAGRAM_SIZE, ShortHeader,
 };

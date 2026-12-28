@@ -24,6 +24,10 @@ members = ["crates/wire", "bake"]
 exclude = ["crates/wire/fuzz"]
 resolver = "3"
 
+# Tests run optimised at level 1: the statistical tests of identifier generators issue millions of identifiers, about six times faster than unoptimised.
+[profile.test]
+opt-level = 1
+
 [workspace.metadata.bake]
 manifest = "bake/Cargo.toml"
 
