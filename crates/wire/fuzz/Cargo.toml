@@ -20,6 +20,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "frame_encode"
+path = "fuzz_targets/frame_encode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "header"
 path = "fuzz_targets/header.rs"
 test = false

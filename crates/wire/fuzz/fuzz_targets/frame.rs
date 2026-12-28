@@ -31,7 +31,7 @@ fuzz_target!(|payload: &[u8]| {
             }
             assert_eq!(ranges.count(), count);
             assert_eq!(Some(ack.smallest()), previous);
-            assert!(*ack.ranges().next().unwrap().end() == ack.largest);
+            assert!(*ack.ranges().next().unwrap().end() == ack.largest());
         }
         let mut output = [0u8; 2048];
         let written = frame

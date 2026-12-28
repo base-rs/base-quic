@@ -3,7 +3,7 @@
 
 //! Transport parameters, which each endpoint sends in its TLS handshake ([RFC 9000 §18](https://www.rfc-editor.org/rfc/rfc9000.html#section-18)), with `max_datagram_frame_size` ([RFC 9221 §3](https://www.rfc-editor.org/rfc/rfc9221.html#section-3)) and `grease_quic_bit` ([RFC 9287 §3](https://www.rfc-editor.org/rfc/rfc9287.html#section-3)).
 //!
-//! Parameters this endpoint does not know, including the reserved ones peers send to exercise that rule, are ignored, as are `version_information` ([RFC 9368](https://www.rfc-editor.org/rfc/rfc9368.html)) until compatible version negotiation is supported. Checking that the connection identifier parameters match the ones the packets used is the handshake's.
+//! Parameters this endpoint does not know, including the reserved ones peers send to exercise that rule, are ignored, as are `version_information` ([RFC 9368](https://www.rfc-editor.org/rfc/rfc9368.html)) until compatible version negotiation is supported. Checking that the connection identifier parameters match the ones the packets used, and that those RFC 9000 §7.3 requires, `initial_source_connection_id` and a server's `original_destination_connection_id`, are present, is the handshake's.
 
 use crate::{TransportErrorCode, frame::RESET_TOKEN_SIZE};
 use base_quic_wire::{ConnectionId, VarInt};
@@ -68,7 +68,7 @@ pub struct TransportParameters {
     pub max_idle_timeout: u64,
     /// The stateless reset token of the server's handshake identifier; a server's only.
     pub stateless_reset_token: Option<[u8; RESET_TOKEN_SIZE]>,
-    /// The largest UDP payload the endpoint receives, in bytes, from 1200 to 65527.
+    /// The largest UDP payload the endpoint receives, in bytes, at least 1200; values above 65527, the largest a UDP datagram carries, are allowed and mean no limit beyond it.
     pub max_udp_payload_size: u64,
     /// The connection's initial data limit, in bytes.
     pub initial_max_data: u64,
@@ -96,7 +96,7 @@ pub struct TransportParameters {
     pub initial_source_connection_id: Option<ConnectionId>,
     /// The source identifier of the server's Retry packet, if it sent one; a server's only.
     pub retry_source_connection_id: Option<ConnectionId>,
-    /// The largest DATAGRAM frame the endpoint receives, in bytes, or `None` if it receives none.
+    /// The largest DATAGRAM frame the endpoint receives, in bytes, or `None` if it receives none, which a peer also says by sending 0 ([RFC 9221 §3](https://www.rfc-editor.org/rfc/rfc9221.html#section-3)), so that `Some` is never 0.
     pub max_datagram_frame_size: Option<u64>,
     /// Whether the endpoint accepts packets with the fixed bit cleared.
     pub grease_quic_bit: bool,
@@ -131,9 +131,9 @@ impl Default for TransportParameters {
 /// A server's preferred address ([RFC 9000 §18.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-18.2)), with the connection identifier and reset token to use there.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PreferredAddress {
-    /// The IPv4 address, or `None`, sent as all zeros.
+    /// The IPv4 address, or `None`, sent as all zeros, which is how an unspecified address with port 0 reads back, and so is refused when written.
     pub ipv4: Option<SocketAddrV4>,
-    /// The IPv6 address, or `None`, sent as all zeros.
+    /// The IPv6 address, or `None`, sent as all zeros, which is how an unspecified address with port 0 reads back, and so is refused when written. The parameter carries no flow label or scope, which read back as 0, and so are refused when written if not 0.
     pub ipv6: Option<SocketAddrV6>,
     /// The connection identifier, never empty.
     pub connection_id: ConnectionId,
@@ -234,7 +234,10 @@ impl TransportParameters {
             RETRY_SOURCE_CONNECTION_ID => {
                 self.retry_source_connection_id = Some(connection_id(value)?);
             }
-            MAX_DATAGRAM_FRAME_SIZE => self.max_datagram_frame_size = Some(integer(value)?),
+            // 0 means no DATAGRAM frames, as leaving the parameter out does.
+            MAX_DATAGRAM_FRAME_SIZE => {
+                self.max_datagram_frame_size = Some(integer(value)?).filter(|&size| size != 0);
+            }
             // The only other identifier `parse` passes on.
             _ => self.grease_quic_bit = flag(value)?,
         }
@@ -250,6 +253,7 @@ impl TransportParameters {
             || self.ack_delay_exponent > ACK_DELAY_EXPONENT_LIMIT
             || self.max_ack_delay >= MAX_ACK_DELAY_BOUND
             || self.active_connection_id_limit < 2
+            || self.max_datagram_frame_size == Some(0)
         {
             return None;
         }
@@ -306,7 +310,17 @@ impl TransportParameters {
             writer.bytes(DISABLE_ACTIVE_MIGRATION, &[])?;
         }
         if let Some(address) = &self.preferred_address {
-            if address.connection_id.is_empty() {
+            // What would not read back the same is refused.
+            if address.connection_id.is_empty()
+                || address
+                    .ipv4
+                    .is_some_and(|ipv4| ipv4.ip().is_unspecified() && ipv4.port() == 0)
+                || address.ipv6.is_some_and(|ipv6| {
+                    (ipv6.ip().is_unspecified() && ipv6.port() == 0)
+                        || ipv6.flowinfo() != 0
+                        || ipv6.scope_id() != 0
+                })
+            {
                 return None;
             }
             let mut value = [0u8; PREFERRED_ADDRESS_FIXED_SIZE + ConnectionId::SIZE_LIMIT];

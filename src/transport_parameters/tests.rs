@@ -85,7 +85,7 @@ fn every_parameter() -> TransportParameters {
         active_connection_id_limit: 8,
         initial_source_connection_id: ConnectionId::new(&[]),
         retry_source_connection_id: ConnectionId::new(&[5; 4]),
-        max_datagram_frame_size: Some(0),
+        max_datagram_frame_size: Some(1200),
         grease_quic_bit: true,
     }
 }
@@ -139,6 +139,34 @@ fn every_parameter_round_trips() {
         Some(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 443))
     );
     assert_eq!(address.ipv6, None);
+    // A `max_datagram_frame_size` of 0 receives no DATAGRAM frames, as leaving it out does.
+    assert_eq!(
+        TransportParameters::parse(&hex("200100"), Role::Client),
+        Ok(TransportParameters::default())
+    );
+    // The smallest `max_udp_payload_size`, and one beyond any UDP datagram.
+    for (input, size) in [("030244b0", 1200), ("0304 80010000", 65536)] {
+        let input = hex(&input.replace(' ', ""));
+        assert_eq!(
+            TransportParameters::parse(&input, Role::Client)
+                .unwrap()
+                .max_udp_payload_size,
+            size
+        );
+    }
+}
+
+/// Parameters with only a preferred address.
+fn preferred(ipv4: Option<SocketAddrV4>, ipv6: Option<SocketAddrV6>) -> TransportParameters {
+    TransportParameters {
+        preferred_address: Some(PreferredAddress {
+            ipv4,
+            ipv6,
+            connection_id: ConnectionId::new(&[6]).unwrap(),
+            stateless_reset_token: [7; 16],
+        }),
+        ..TransportParameters::default()
+    }
 }
 
 #[test]
@@ -178,6 +206,10 @@ fn writing_refuses_what_reading_would() {
             ..TransportParameters::default()
         },
         TransportParameters {
+            max_datagram_frame_size: Some(0),
+            ..TransportParameters::default()
+        },
+        TransportParameters {
             preferred_address: Some(PreferredAddress {
                 ipv4: None,
                 ipv6: None,
@@ -186,6 +218,20 @@ fn writing_refuses_what_reading_would() {
             }),
             ..TransportParameters::default()
         },
+        // Addresses that would read back as none, or without their flow label or scope.
+        preferred(Some(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)), None),
+        preferred(
+            None,
+            Some(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+        ),
+        preferred(
+            None,
+            Some(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 443, 1, 0)),
+        ),
+        preferred(
+            None,
+            Some(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 443, 0, 1)),
+        ),
     ] {
         assert_eq!(parameters.encode(&mut output), None, "{parameters:?}");
     }

@@ -53,6 +53,8 @@ const CONNECTION_CLOSE_APPLICATION: u64 = 0x1d;
 const HANDSHAKE_DONE: u64 = 0x1e;
 const DATAGRAM: u64 = 0x30;
 const DATAGRAM_LENGTH: u64 = 0x01;
+/// DATAGRAM with its Length field.
+const DATAGRAM_WITH_LENGTH: u64 = DATAGRAM | DATAGRAM_LENGTH;
 
 /// The kinds of packet a frame may be sent in, which [`Frame::is_allowed_in`] checks ([RFC 9000 §12.4](https://www.rfc-editor.org/rfc/rfc9000.html#section-12.4)).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -187,12 +189,12 @@ pub enum Frame<'a> {
 /// An ACK frame, whose ranges are read as they are iterated, having been checked when it was parsed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AckFrame<'a> {
-    /// The largest packet number acknowledged.
-    pub largest: u64,
+    /// The largest packet number acknowledged, which the ranges below are read against, and so private.
+    largest: u64,
     /// The acknowledgment delay, in the sender's units of `2^ack_delay_exponent` microseconds.
-    pub delay: u64,
+    delay: u64,
     /// The ECN counts, which only frames of type 0x03 carry.
-    pub ecn: Option<EcnCounts>,
+    ecn: Option<EcnCounts>,
     /// The size of the first range, below `largest`.
     first_range: u64,
     /// The count of ranges after the first.
@@ -244,7 +246,7 @@ pub struct StreamHeader {
     /// The offset of the data in the stream; 0 is written by omitting the field.
     pub offset: u64,
     /// The size of the data, in bytes, or `None` for data that runs to the end of the packet, as the last frame's may.
-    pub length: Option<usize>,
+    pub size: Option<usize>,
     /// Whether the data ends the stream.
     pub fin: bool,
 }
@@ -256,15 +258,15 @@ impl StreamHeader {
         if self.offset != 0 {
             size += integer_size(self.offset);
         }
-        if let Some(length) = self.length {
-            size += integer_size(length as u64);
+        if let Some(data_size) = self.size {
+            size += integer_size(data_size as u64);
         }
         size
     }
 
-    /// Writes the header at the start of `output`, returning its size, or `None` if it does not fit, a value exceeds 2^62 − 1, or the data would end past 2^62 − 1 in the stream, where `length` is `None`, by `offset` alone. On `None`, part of the header may have been written.
+    /// Writes the header at the start of `output`, returning its size, or `None` if it does not fit, a value exceeds 2^62 − 1, or the data would end past 2^62 − 1 in the stream, where `size` is `None`, by `offset` alone. On `None`, part of the header may have been written.
     pub fn encode(&self, output: &mut [u8]) -> Option<usize> {
-        let length = self.length.map(|length| length as u64);
+        let length = self.size.map(|size| size as u64);
         if self.offset.checked_add(length.unwrap_or(0))? > VALUE_LIMIT {
             return None;
         }
@@ -292,6 +294,24 @@ impl StreamHeader {
 }
 
 impl<'a> AckFrame<'a> {
+    /// The largest packet number acknowledged.
+    #[inline]
+    pub fn largest(&self) -> u64 {
+        self.largest
+    }
+
+    /// The acknowledgment delay, in the sender's units of `2^ack_delay_exponent` microseconds.
+    #[inline]
+    pub fn delay(&self) -> u64 {
+        self.delay
+    }
+
+    /// The ECN counts, which only frames of type 0x03 carry.
+    #[inline]
+    pub fn ecn(&self) -> Option<EcnCounts> {
+        self.ecn
+    }
+
     /// The acknowledged ranges of packet numbers, from the largest down.
     pub fn ranges(&self) -> AckRanges<'a> {
         AckRanges {
@@ -311,7 +331,7 @@ impl<'a> AckFrame<'a> {
 
     /// Writes an ACK frame for `ranges`, which go from the largest packet number down, each below the last with a gap of at least one, at the start of `output`. At most [`ACK_RANGE_COUNT_LIMIT`] ranges are written, and fewer if the rest do not fit; the oldest are left out, as a receiver may.
     ///
-    /// Returns the frame's size and the count of ranges written, or `None` if `ranges` is empty, not even the first range fits, a value exceeds 2^62 − 1, or a range written is empty, overlaps the one before it or touches it. On `None`, part of the frame may have been written.
+    /// Returns the frame's size and the count of ranges written, or `None` if `ranges` is empty, not even the first range fits, a value exceeds 2^62 − 1, or a range reached is empty, overlaps the one before it or touches it. On `None`, part of the frame may have been written.
     pub fn encode(
         output: &mut [u8],
         delay: u64,
@@ -585,7 +605,7 @@ impl<'a> Frame<'a> {
             DATAGRAM => Frame::Datagram {
                 data: reader.rest(),
             },
-            0x31 => {
+            DATAGRAM_WITH_LENGTH => {
                 let size = reader.integer()?;
                 Frame::Datagram {
                     data: reader.bytes(size)?,
@@ -694,7 +714,7 @@ impl<'a> Frame<'a> {
                 }
             }
             Frame::HandshakeDone => HANDSHAKE_DONE,
-            Frame::Datagram { .. } => DATAGRAM | DATAGRAM_LENGTH,
+            Frame::Datagram { .. } => DATAGRAM_WITH_LENGTH,
         }
     }
 
@@ -729,7 +749,7 @@ impl<'a> Frame<'a> {
         size.0
     }
 
-    /// Writes the frame at the start of `output`, returning its size, or `None` if it does not fit or a value exceeds 2^62 − 1. A STREAM or DATAGRAM frame is written with its length; [`StreamHeader`] writes one without. On `None`, part of the frame may have been written.
+    /// Writes the frame at the start of `output`, returning its size, or `None` if it does not fit or breaks a rule that [`parse`](Self::parse) checks, so that what is written always reads back: a value exceeding 2^62 − 1, PADDING of no bytes, an empty token, a stream count above 2^60, CRYPTO or STREAM data ending past 2^62 − 1, or a NEW_CONNECTION_ID whose identifier is empty or longer than 20 bytes or whose Retire Prior To exceeds its sequence number. A STREAM or DATAGRAM frame is written with its length; [`StreamHeader`] writes one without. On `None`, part of the frame may have been written.
     pub fn encode(&self, output: &mut [u8]) -> Option<usize> {
         let mut writer = Writer::new(output);
         self.write(&mut writer)?;
@@ -738,6 +758,7 @@ impl<'a> Frame<'a> {
 
     fn write(&self, sink: &mut impl Sink) -> Option<()> {
         match self {
+            Frame::Padding { size: 0 } => return None,
             Frame::Padding { size } => return sink.zeros(*size),
             Frame::Ack(ack) => {
                 sink.integer(self.frame_type())?;
@@ -773,9 +794,13 @@ impl<'a> Frame<'a> {
                 sink.integer(error_code)?;
             }
             Frame::Crypto { offset, data } => {
+                if offset.checked_add(data.len() as u64)? > VALUE_LIMIT {
+                    return None;
+                }
                 sink.integer(offset)?;
                 sink.prefixed(data)?;
             }
+            Frame::NewToken { token: [] } => return None,
             Frame::NewToken { token } => sink.prefixed(token)?,
             Frame::Stream(stream) => {
                 if stream.offset.checked_add(stream.data.len() as u64)? > VALUE_LIMIT {
@@ -792,22 +817,37 @@ impl<'a> Frame<'a> {
                 sink.integer(stream_id)?;
                 sink.integer(maximum)?;
             }
-            Frame::MaxStreams { maximum, .. } => sink.integer(maximum)?,
+            Frame::MaxStreams { maximum, .. } => {
+                if maximum > STREAM_COUNT_LIMIT {
+                    return None;
+                }
+                sink.integer(maximum)?;
+            }
             Frame::DataBlocked { limit } => sink.integer(limit)?,
             Frame::StreamDataBlocked { stream_id, limit } => {
                 sink.integer(stream_id)?;
                 sink.integer(limit)?;
             }
-            Frame::StreamsBlocked { limit, .. } => sink.integer(limit)?,
+            Frame::StreamsBlocked { limit, .. } => {
+                if limit > STREAM_COUNT_LIMIT {
+                    return None;
+                }
+                sink.integer(limit)?;
+            }
             Frame::NewConnectionId {
                 sequence,
                 retire_prior_to,
                 connection_id,
                 reset_token,
             } => {
+                if retire_prior_to > sequence
+                    || !(1..=ConnectionId::SIZE_LIMIT).contains(&connection_id.len())
+                {
+                    return None;
+                }
                 sink.integer(sequence)?;
                 sink.integer(retire_prior_to)?;
-                sink.bytes(&[u8::try_from(connection_id.len()).ok()?])?;
+                sink.bytes(&[connection_id.len() as u8])?;
                 sink.bytes(connection_id)?;
                 sink.bytes(reset_token)?;
             }

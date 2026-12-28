@@ -64,7 +64,7 @@ fn reads_the_server_initial_payload() {
     let Some(Ok(Frame::Ack(ack))) = frames.next() else {
         panic!("an ACK frame");
     };
-    assert_eq!((ack.largest, ack.delay, ack.ecn), (0, 0, None));
+    assert_eq!((ack.largest(), ack.delay(), ack.ecn()), (0, 0, None));
     assert_eq!(ack.ranges().collect::<Vec<_>>(), [0..=0]);
     assert_eq!(ack.smallest(), 0);
     let Some(Ok(Frame::Crypto { offset: 0, data })) = frames.next() else {
@@ -283,7 +283,7 @@ fn senders_write_the_ranges_that_fit() {
         panic!("an ACK frame");
     };
     assert_eq!(size, bytes.len());
-    assert_eq!(ack.delay, 25);
+    assert_eq!(ack.delay(), 25);
     assert_eq!(ack.ranges().collect::<Vec<_>>(), ranges);
     // Room for the first range and one more: the oldest is left out.
     let (encoding, bytes) = encode_ack(bytes.len() - 1, &ranges, None).unwrap();
@@ -309,12 +309,14 @@ fn senders_write_the_ranges_that_fit() {
         full.len(),
         encode_ack(64, &ranges, None).unwrap().1.len() + 3
     );
+    // Exactly the room the counts need, after the ranges, keeps every range.
+    assert_eq!(encode_ack(full.len(), &ranges, Some(ecn)).unwrap().1, full);
     let (encoding, bytes) = encode_ack(full.len() - 1, &ranges, Some(ecn)).unwrap();
     assert_eq!(encoding.range_count, 1);
     let Ok((Frame::Ack(ack), _)) = parse(&bytes) else {
         panic!("an ACK frame");
     };
-    assert_eq!(ack.ecn, Some(ecn));
+    assert_eq!(ack.ecn(), Some(ecn));
     assert_eq!(ack.ranges().collect::<Vec<_>>(), [100..=100]);
     // Ranges beyond the limit are left out.
     let many: Vec<_> = (0..100u64)
@@ -379,7 +381,7 @@ fn stream_headers_precede_data_copied_after_them() {
             StreamHeader {
                 stream_id: 4,
                 offset: 0,
-                length: None,
+                size: None,
                 fin: false,
             },
             "0804",
@@ -388,7 +390,7 @@ fn stream_headers_precede_data_copied_after_them() {
             StreamHeader {
                 stream_id: 4,
                 offset: 0,
-                length: Some(5),
+                size: Some(5),
                 fin: true,
             },
             "0b0405",
@@ -397,7 +399,7 @@ fn stream_headers_precede_data_copied_after_them() {
             StreamHeader {
                 stream_id: 1 << 10,
                 offset: 1 << 20,
-                length: Some(5),
+                size: Some(5),
                 fin: false,
             },
             "0e44008010000005",
@@ -406,7 +408,7 @@ fn stream_headers_precede_data_copied_after_them() {
             StreamHeader {
                 stream_id: 1,
                 offset: 7,
-                length: None,
+                size: None,
                 fin: true,
             },
             "0d0107",
@@ -436,25 +438,25 @@ fn stream_headers_precede_data_copied_after_them() {
         StreamHeader {
             stream_id: 0,
             offset: (1 << 62) - 4,
-            length: Some(4),
+            size: Some(4),
             fin: false,
         },
         StreamHeader {
             stream_id: 0,
             offset: 1 << 62,
-            length: None,
+            size: None,
             fin: false,
         },
         StreamHeader {
             stream_id: 0,
             offset: u64::MAX,
-            length: Some(1),
+            size: Some(1),
             fin: false,
         },
         StreamHeader {
             stream_id: 1 << 62,
             offset: 0,
-            length: None,
+            size: None,
             fin: false,
         },
     ] {
@@ -463,7 +465,7 @@ fn stream_headers_precede_data_copied_after_them() {
     let ends_at_the_limit = StreamHeader {
         stream_id: 0,
         offset: (1 << 62) - 4,
-        length: Some(3),
+        size: Some(3),
         fin: true,
     };
     assert!(ends_at_the_limit.encode(&mut output).is_some());
@@ -517,6 +519,15 @@ fn refuses_inconsistent_frames() {
             fin: false
         })
     );
+    // So may CRYPTO data.
+    let bytes = hex("06fffffffffffffffe01aa");
+    assert_eq!(
+        parse(&bytes).unwrap().0,
+        Frame::Crypto {
+            offset: (1 << 62) - 2,
+            data: &[0xaa]
+        }
+    );
     let datagram = hex("30aabb");
     let (frame, _) = parse(&datagram).unwrap();
     assert_eq!(
@@ -525,17 +536,61 @@ fn refuses_inconsistent_frames() {
             data: &[0xaa, 0xbb]
         }
     );
-    // Writing refuses an identifier too long for its size field, and values beyond 2^62 − 1.
+    // Writing refuses what reading would, and values beyond 2^62 − 1.
     let token = [0; 16];
     let mut output = [0u8; 512];
-    let long = [0u8; 256];
-    let frame = Frame::NewConnectionId {
-        sequence: 0,
-        retire_prior_to: 0,
-        connection_id: &long,
+    let new_connection_id = |sequence, retire_prior_to, connection_id| Frame::NewConnectionId {
+        sequence,
+        retire_prior_to,
+        connection_id,
         reset_token: &token,
     };
-    assert_eq!(frame.encode(&mut output), None);
+    for frame in [
+        new_connection_id(0, 0, &[]),
+        new_connection_id(0, 0, &[0; 21]),
+        new_connection_id(0, 0, &[0; 256]),
+        new_connection_id(1, 2, &[0; 8]),
+        Frame::Padding { size: 0 },
+        Frame::NewToken { token: &[] },
+        Frame::MaxStreams {
+            bidirectional: true,
+            maximum: (1 << 60) + 1,
+        },
+        Frame::StreamsBlocked {
+            bidirectional: false,
+            limit: (1 << 60) + 1,
+        },
+        Frame::Crypto {
+            offset: (1 << 62) - 1,
+            data: &[0xaa],
+        },
+        Frame::Crypto {
+            offset: u64::MAX,
+            data: &[0xaa],
+        },
+    ] {
+        assert_eq!(frame.encode(&mut output), None, "{frame:?}");
+    }
+    // At their limits, they are written.
+    for frame in [
+        new_connection_id(2, 2, &[0; 1]),
+        new_connection_id(2, 2, &[0; 20]),
+        Frame::MaxStreams {
+            bidirectional: true,
+            maximum: 1 << 60,
+        },
+        Frame::StreamsBlocked {
+            bidirectional: false,
+            limit: 1 << 60,
+        },
+        Frame::Crypto {
+            offset: (1 << 62) - 2,
+            data: &[0xaa],
+        },
+    ] {
+        let size = frame.encode(&mut output).unwrap();
+        assert_eq!(parse(&output[..size]), Ok((frame, size)));
+    }
     assert_eq!(
         Frame::MaxData { maximum: 1 << 62 }.encode(&mut output),
         None
