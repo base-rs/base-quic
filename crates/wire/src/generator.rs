@@ -30,9 +30,13 @@ const TICK_BITS: u32 = 32;
 ///
 /// QUIC-LB forbids reusing a nonce under a server identifier and key at all, which covers an endpoint restarted with the same server identifier while the key is unchanged. A repeated identifier lets whoever held it first reset the connection now holding it with their copy of its stateless reset token.
 ///
-/// With encryption and nonces of at least 8 bytes, each nonce carries a tick, whole seconds since [`EPOCH`](Self::EPOCH), so that restarts never share one. A generator takes the tick after the second it starts in, and issues nothing until that second begins, so a restart within the same second takes a later tick than any its predecessor issued under. When a tick's counts are used, the generator moves to the current second, or the next tick if the clock has not passed it. The tick is XORed with a fixed, public mix of the permuted count: the count still determines it, but no bit of the plaintext stays constant across identifiers, which would otherwise let an observer distinguish the four-pass scheme's ciphertexts without knowing any plaintext. An 8-byte nonce leaves 31 bits of count a second; ticks run out 136 years after the epoch.
+/// With encryption and nonces of at least 8 bytes, each nonce carries a tick, whole seconds since [`EPOCH`](Self::EPOCH), so that successive instances never share one. A generator takes the tick after the second it is made in, and issues nothing until that second begins. It stays on a tick until the tick's counts are used, 2^31 at 8 bytes, which at 10⁵ identifiers a second lasts hours, then moves to the current second, or to the next tick if the clock has not passed it. So a generator made after its predecessor last issued, even within the same second, takes a later tick than any its predecessor issued under. The tick is XORed with a fixed, public mix of the permuted count: the count still determines it, but no bit of the plaintext beyond the server identifier and the reserved bit stays constant across identifiers, which would otherwise let an observer distinguish the four-pass scheme's ciphertexts without knowing any plaintext. Ticks run out 136 years after the epoch.
 ///
-/// This needs a wall clock that does not go back across restarts of an endpoint holding a server identifier, including when it moves to another host: a generator refuses a clock before the epoch, as on a host that started without a real-time clock, and endpoints should start after the clock is synchronised. If a clock does step back onto a tick an earlier instance used, the random permutation keys still keep the instances' nonces apart except by chance: two instances issuing `n₁` and `n₂` identifiers in that tick repeat about `n₁ n₂ / 2^31` nonces at 8 bytes.
+/// That guarantee holds only for instances that follow one another. At most one generator may be live for a server identifier and key, across every process and host, and each must be made after its predecessor has stopped issuing, from a wall clock that does not go back, including when the server identifier moves to another host. Generators live at the same time can share a tick, as workers started together, or an instance draining while its replacement starts, can: two that issue `n₁` and `n₂` identifiers in a shared tick repeat about `n₁ n₂ / 2^31` nonces at 8 bytes, which for an hour each at 10⁵ identifiers a second is millions. Workers therefore share one generator, and instances that overlap, including a replacement started before its predecessor finishes draining, need different server identifiers.
+///
+/// A generator refuses a clock before the epoch, as on a host that started without a real-time clock. A clock that steps back below a generator's tick stops it issuing for as long as the step, since it waits for its tick to begin: start endpoints after the clock is synchronised, or replace a stalled generator with one under another server identifier. If a clock steps back onto a tick an earlier instance used, the random permutation keys still keep the instances' nonces apart except by chance, at the rate above.
+///
+/// [`EPOCH`](Self::EPOCH), the tick's width, the mask and the layout of the nonce are a contract between versions of this crate issuing under one server identifier and key, since an upgrade is a restart: a change to any of them needs a new key.
 ///
 /// Clear-text configurations, whose nonces must show no observable relationship and so cannot carry a tick ([§5.4](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-5.4)), and nonces of 4 to 7 bytes, too small for a tick and a useful count, have no tick. Their instances share only the independence of their random permutation keys: two instances issuing `n₁` and `n₂` identifiers repeat about `n₁ n₂ / 2^b` nonces, with `b` at least `8 × min(nonce size, 8) − 1`, more where nonce bytes beyond eight are random, which for a 4-byte nonce is about 470 for a million identifiers each. Each instance of an endpoint under such a configuration therefore needs its own server identifier, or the configuration a new key, before it issues.
 ///
@@ -95,11 +99,11 @@ impl ConnectionIdGenerator {
         self.nonces.remaining(time)
     }
 
-    /// Issues an identifier at the wall-clock `time` since the Unix epoch, with `server_use` after the nonce, taking the first octet's random bits, and any nonce bytes the count and tick leave, from `random`.
+    /// Issues an identifier at the wall-clock `time` since the Unix epoch, which must be the clock's current reading and never a later time such as a [`NotBefore`](IssueError::NotBefore) value: a nonce issued ahead of the clock lets an instance started after this one, within that second, share its tick. The identifier has `server_use` after the nonce; the first octet's random bits, and any nonce bytes the count and tick leave, come from `random`.
     ///
     /// # Errors
     ///
-    /// - [`IssueError::NotBefore`] until the generator's tick begins: just after it starts, after its tick's counts run out before the clock reaches the next, or when the clock steps back.
+    /// - [`IssueError::NotBefore`] until the generator's tick begins: just after it starts, after its tick's counts run out before the clock reaches the next, or, for as long as the step, when the clock steps back.
     /// - [`IssueError::Exhausted`] once every nonce is used.
     /// - [`IssueError::ServerUseSize`] if `server_use` is not the configuration's size.
     pub fn issue(
@@ -132,7 +136,8 @@ impl fmt::Debug for ConnectionIdGenerator {
             .field("codec", &self.codec)
             .field("server_id", &self.server_id)
             .field("tick", &self.nonces.ticks.map(|ticks| ticks.tick))
-            .field("issued", &self.nonces.next)
+            // Within the current tick, for nonces with one.
+            .field("count", &self.nonces.next)
             .finish()
     }
 }
@@ -304,6 +309,7 @@ impl NonceSequence {
         self.next += 1;
         let head_bits = (8 * nonce.len() as u32).min(1 + ticks.bits + 63);
         let count_bits = head_bits - 1 - ticks.bits;
+        debug_assert!(self.bits <= count_bits, "the count overlaps the tick");
         let tick = (ticks.tick ^ mix(value)) & ((1 << ticks.bits) - 1);
         let head = (u128::from(tick) << count_bits | u128::from(value)).to_be_bytes();
         let (written, rest) = nonce.split_at_mut(head_bits as usize / 8);

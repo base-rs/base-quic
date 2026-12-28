@@ -101,7 +101,7 @@ pub struct RoutingConfiguration {
 }
 
 impl RoutingConfiguration {
-    /// Base's default configuration under `codepoint`, encrypted with `key`: a 3-byte server identifier, for up to 16 million servers, and an 8-byte nonce, the smallest whose nonces carry a tick and so stay unique across restarts ([`ConnectionIdGenerator`](crate::ConnectionIdGenerator)). Identifiers are 12 bytes.
+    /// Base's default configuration under `codepoint`, encrypted with `key`: a 3-byte server identifier, for up to 16 million servers, and an 8-byte nonce, the smallest whose nonces carry a tick and so stay unique across restarts that follow one another ([`ConnectionIdGenerator`](crate::ConnectionIdGenerator)). Identifiers are 12 bytes.
     pub fn encrypted(codepoint: Codepoint, key: [u8; 16]) -> Self {
         Self {
             codepoint,

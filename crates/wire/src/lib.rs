@@ -36,11 +36,16 @@
 //! let configuration = RoutingConfiguration::encrypted(Codepoint::new(0).unwrap(), [0x5c; 16]);
 //! let server_id = ServerId::new(&[1, 2, 3]).unwrap();
 //! let codec = ConnectionIdCodec::new(configuration).unwrap();
-//! let started = std::time::UNIX_EPOCH.elapsed().unwrap();
-//! let mut generator = ConnectionIdGenerator::new(codec.clone(), server_id, started, &mut SystemRandom).unwrap();
-//! // A generator issues from the next second, so that it never shares one with an instance before it.
-//! let Err(IssueError::NotBefore(time)) = generator.issue(&[], started, &mut SystemRandom) else { unreachable!("the generator's tick has not begun") };
-//! let identifier = generator.issue(&[], time, &mut SystemRandom).unwrap();
+//! let now = || std::time::UNIX_EPOCH.elapsed().unwrap();
+//! let mut generator = ConnectionIdGenerator::new(codec.clone(), server_id, now(), &mut SystemRandom).unwrap();
+//! // A generator issues from the next second, so that it never shares one with an instance before it. Always pass the clock's current reading: issuing at the `NotBefore` time ahead of the clock would let a successor share the tick.
+//! let identifier = loop {
+//!     match generator.issue(&[], now(), &mut SystemRandom) {
+//!         Ok(identifier) => break identifier,
+//!         Err(IssueError::NotBefore(time)) => std::thread::sleep(time.saturating_sub(now())),
+//!         Err(error) => panic!("{error}"),
+//!     }
+//! };
 //!
 //! let mut codecs = ConnectionIdCodecs::new();
 //! codecs.insert(codec);

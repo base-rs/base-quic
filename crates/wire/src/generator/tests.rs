@@ -10,7 +10,7 @@ use crate::{
     ServerIdProtection, is_unroutable, random::tests::Sequence,
 };
 use core::time::Duration;
-use std::{collections::BTreeSet, format, vec::Vec};
+use std::{collections::BTreeSet, format, string::String, vec::Vec};
 
 const EPOCH: Duration = ConnectionIdGenerator::EPOCH;
 const KEY: ServerIdProtection = ServerIdProtection::Encrypted([0x42; 16]);
@@ -170,7 +170,7 @@ fn issues_distinct_routable_identifiers() {
                 "the first octet's low bits are random"
             );
             let debug = format!("{generator:?}");
-            assert!(debug.contains("issued: 512"), "{debug}");
+            assert!(debug.contains("count: 512"), "{debug}");
             assert_eq!(debug.contains("tick: Some(1001)"), timed, "{debug}");
         }
     }
@@ -308,9 +308,9 @@ fn a_restart_in_the_same_second_takes_a_later_tick() {
     assert_eq!(replay(3), replay(3));
 }
 
-/// A clock stepped back onto a tick an earlier instance issued under, as after restoring a virtual machine before its clock is synchronised, leaves only the instances' random permutation keys between them: their nonces coincide as two independent random permutations of the count do, `n₁ n₂ / 2^bits` in expectation, rather than all at once. This checks that rate through generators whose count is cut to 12 bits.
+/// Two instances on the same tick, as generators live at the same time can be, or one whose clock stepped back onto a tick an earlier instance issued under, have only their random permutation keys between them: their nonces coincide as two independent random permutations of the count do, `n₁ n₂ / 2^bits` in expectation, rather than all at once. This checks that rate through generators whose count is cut to 12 bits.
 #[test]
-fn a_clock_stepped_back_collides_only_at_the_random_rate() {
+fn instances_on_one_tick_collide_only_at_the_random_rate() {
     const BITS: u32 = 12;
     const ISSUED: u64 = 64;
     const TRIALS: u32 = 400;
@@ -341,7 +341,7 @@ fn a_clock_stepped_back_collides_only_at_the_random_rate() {
     );
 }
 
-/// When a tick's counts run out, the generator moves to the current second, or waits for the next tick if the clock has not passed it, drawing a new key each time.
+/// When a tick's counts run out, the generator moves to the current second, or waits for the next tick if the clock has not passed it, drawing a new key each time: otherwise the c-th nonces of successive ticks would differ only in the tick, a relationship an observer pairing them by issue order could use.
 #[test]
 fn renews_its_tick_when_the_count_runs_out() {
     let codec = codec(3, 8, 0, KEY);
@@ -350,10 +350,12 @@ fn renews_its_tick_when_the_count_runs_out() {
     let (mut generator, start) = started(&codec, server_id, at(40, 0), &mut random);
     generator.nonces = NonceSequence::timed(random_key(&mut random), 4, 41, TICK_BITS);
     let mut seen = BTreeSet::new();
+    let mut counts = Vec::new();
     let mut issue = |generator: &mut ConnectionIdGenerator, time, random: &mut Sequence| {
         let identifier = generator.issue(&[], time, random)?;
         let nonce = codec.decode(&identifier).unwrap().nonce().to_vec();
         let tick = tick_of(&nonce, TICK_BITS);
+        counts.push(u32::from_be_bytes(nonce[4..].try_into().unwrap()) & 0x7fff_ffff);
         assert!(seen.insert(nonce), "a nonce repeats");
         Ok::<u64, IssueError>(tick)
     };
@@ -378,6 +380,58 @@ fn renews_its_tick_when_the_count_runs_out() {
         Err(IssueError::NotBefore(at(46, 0)))
     );
     assert_eq!(issue(&mut generator, at(46, 0), &mut random), Ok(46));
+    // Each full tick permutes its counts in another order, under its own key; two orders of 16 agree by chance once in 16!.
+    let orders: Vec<&[u32]> = counts.chunks(16).take(3).collect();
+    for order in &orders {
+        let mut sorted = order.to_vec();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..16).collect::<Vec<u32>>());
+    }
+    assert_ne!(orders[0], orders[1]);
+    assert_ne!(orders[1], orders[2]);
+}
+
+/// SplitMix64's finaliser, which masks the tick, is the published one: the first output of SplitMix64 seeded with zero.
+#[test]
+fn the_mask_is_splitmix64() {
+    assert_eq!(mix(0x9e37_79b9_7f4a_7c15), 0xe220_a839_7b1d_cdaf);
+}
+
+/// The layout of time-prefixed nonces is a contract between versions issuing under one server identifier and key, since an upgrade is a restart, so these fixed keys, ticks and counts pin it: a change to the epoch, the tick, the mask, the permutation or the layout fails here, and needs a new key.
+#[test]
+fn time_prefixed_nonces_keep_their_layout() {
+    let tick = 0x0123_4567;
+    let time = EPOCH + Duration::from_secs(tick);
+    assert_eq!(time, Duration::from_secs(1_767_225_600 + 0x0123_4567));
+    let mut issued = Vec::new();
+    for (size, bits) in [(8, 31), (12, 63), (16, 63)] {
+        let mut sequence = NonceSequence::timed([0x24; 16], bits, tick, TICK_BITS);
+        let mut random = Sequence(1);
+        for _ in 0..2 {
+            let mut nonce = [0u8; 16];
+            sequence
+                .next(&mut nonce[..size], time, &mut random)
+                .unwrap();
+            assert_eq!(tick_of(&nonce[..size], TICK_BITS), tick);
+            issued.push(hex(&nonce[..size]));
+        }
+    }
+    assert_eq!(
+        issued,
+        [
+            "3dc4850cb5fd2b7c",
+            "4c7761c9c8856de4",
+            "7ff42e367f25cbbe92f8ba0c",
+            "6793e5014c7c9adae46423e0",
+            // The bytes after the first twelve are random.
+            "7ff42e367f25cbbe92f8ba0c41412925",
+            "6793e5014c7c9adae46423e06501710d",
+        ]
+    );
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Ticks run out 2^32 seconds after the epoch, in 2162, and the generator then reports exhaustion rather than wrapping onto earlier ticks.
@@ -422,11 +476,13 @@ fn ticks_run_out() {
     );
 }
 
-/// A ciphertext-only distinguisher against the four-pass scheme, which a tick in clear within the plaintext would enable and the mask prevents.
+/// One ciphertext-only statistic against the four-pass scheme, which a tick in clear within the plaintext would raise and the mask does not. It checks only this statistic, not that the mask is strong: a linear mask passes it too, so [`the_mask_is_splitmix64`] and [`time_prefixed_nonces_keep_their_layout`] pin the mask itself.
 ///
-/// When every plaintext of a tick shares its left half, a collision in the second pass's left half, about one pair in `2^h` for halves of `h` bits, carries the plaintexts' right-half difference into the ciphertexts' right halves; tick bits there make that difference known to whoever knows when each identifier was issued. On a 1 + 4 byte configuration (h = 20) with a 16-bit tick, whose top eleven bits fill the left half with the server identifier and reserved bit and whose low five start the right half, 32 ticks of 2^15 identifiers give a χ² over 31 degrees of freedom that rises by about 22 a server identifier with the tick in clear. Summed over 8 server identifiers it should stay near 248 ± 22 for the masked tick and for nonces without a tick.
+/// When every plaintext of a tick shares its left half, a collision in the second pass's left half, about one pair in `2^h` for halves of `h` bits, carries the plaintexts' right-half difference into the ciphertexts' right halves; tick bits there make that difference known to whoever knows when each identifier was issued. On a 1 + 4 byte configuration (h = 20) with a 16-bit tick, whose top eleven bits fill the left half with the server identifier and reserved bit and whose low five start the right half, 32 ticks of 2^15 identifiers give a χ² over 31 degrees of freedom that rises by about 36 a server identifier with the tick in clear. Summed over 8 server identifiers it should stay near 248 ± 22 for the masked tick and for nonces without a tick.
+///
+/// Every tick issues all 2^15 counts, so the plaintexts of a tick are the same whatever the permutation key, and the clear and masked statistics depend only on the codec key, fixed here: they are one sample under one key, 534 and 252, rather than a test over keys. Only nonces without a tick vary with the random source.
 #[test]
-fn the_masked_tick_leaves_four_pass_indistinguishable() {
+fn the_masked_tick_passes_the_left_half_collision_statistic() {
     const SERVERS: u8 = 8;
     const TICK: u64 = 0x5a5 << 5;
     let codec = codec(1, 4, 0, KEY);
@@ -514,7 +570,7 @@ fn random_and_unroutable_identifiers() {
     }
 }
 
-/// Two instances issuing under the same server identifier and key, such as a process and its restart, share nothing but their random permutation keys, so their nonces coincide only as two independent random permutations of the space do: `n₁ n₂ / 2^bits` in expectation. This checks that rate on a small space, and that the bound is the only protection between instances.
+/// Two instances issuing under the same server identifier and key, such as a process and its restart, share nothing but their random permutation keys, so their nonces coincide only as two independent random permutations of the space do: `n₁ n₂ / 2^bits` in expectation. This checks that rate on a small space, the only protection between instances whose nonces have no tick.
 #[test]
 fn instances_collide_at_the_random_permutation_rate() {
     const BITS: u32 = 12;
