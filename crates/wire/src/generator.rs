@@ -113,7 +113,7 @@ impl ConnectionIdGenerator {
     ///
     /// # Errors
     ///
-    /// - [`IssueError::NotBefore`] while the generator's tick starts at most a second ahead of the clock and has not been issued on: just after it starts, or after its tick's counts run out before the clock reaches the next. A tick further ahead, after the clock stepped back, is issued on, and counted in [`clock_behind`](Self::clock_behind).
+    /// - [`IssueError::NotBefore`] while the generator's tick starts at most a second ahead of the clock and has not been issued on: just after it starts, or after its tick's counts run out before the clock reaches the next; or of a reading up to a second older than the one the tick was chosen from. A tick further ahead, after the clock stepped back, is issued on, and counted in [`clock_behind`](Self::clock_behind).
     /// - [`IssueError::Exhausted`] once every nonce is used.
     /// - [`IssueError::ServerUseSize`] if `server_use` is not the configuration's size.
     pub fn issue(
@@ -320,8 +320,10 @@ impl NonceSequence {
         if self.next >> self.bits != 0 {
             // A new tick, with a new key, so that a tick the clock repeats is still kept apart by chance.
             let now = seconds_since_epoch(time).unwrap_or(0);
+            // The old tick's start is a reading the generator has had, which a late reading must not lose.
+            self.chosen_at =
+                time.max(ConnectionIdGenerator::EPOCH + Duration::from_secs(ticks.tick));
             ticks.tick = now.max(ticks.tick + 1);
-            self.chosen_at = time;
             self.aes = Aes128::new(&random_key(random).into());
             self.next = 0;
         }
@@ -337,7 +339,7 @@ impl NonceSequence {
         Ok(())
     }
 
-    /// [`next`](Self::next) for a tick that starts after the wall-clock `time`, which waits only for a tick that starts at most a second after the latest reading it can trust and that has not been issued on. Waiting for it keeps an instance made in the same second off the tick. A tick already issued on is exposed already, so issuing more on it changes nothing. A tick further ahead means the clock stepped back, which already leaves instances apart only by chance, and waiting would stop the server issuing for as long as the step, so the nonce is written, and counted if the clock reads more than a second before the tick's start. Kept out of line, and returning rather than rejoining `next`, so that the usual path is as it would be without it.
+    /// [`next`](Self::next) for a tick that starts after the wall-clock `time`, which waits only for a tick that has not been issued on, unless `time` is more than a second older than the reading the tick was chosen from. Waiting for it keeps an instance made in the same second off the tick. A tick already issued on is exposed already, so issuing more on it changes nothing. A tick further ahead means the clock stepped back, which already leaves instances apart only by chance, and waiting would stop the server issuing for as long as the step, so the nonce is written, and counted if the clock reads more than a second before the tick's start. Kept out of line, and returning rather than rejoining `next`, so that the usual path is as it would be without it.
     #[cold]
     #[inline(never)]
     fn next_ahead(
@@ -349,13 +351,10 @@ impl NonceSequence {
         random: &mut impl RandomSource,
     ) -> Result<(), IssueError> {
         if self.next == 0 {
-            // A reading up to a second older than the one the tick was chosen from was taken before it and arrived late, as when a worker reads the clock before taking the generator's lock; one older still means the clock stepped back.
-            let reading = if time.saturating_add(WAIT_LIMIT) < self.chosen_at {
-                time
-            } else {
-                time.max(self.chosen_at)
-            };
-            if reading < start && start - reading <= WAIT_LIMIT {
+            // A tick not issued on was chosen, at creation or at a renewal that could not issue on it, from a reading less than a second before its start.
+            debug_assert!(start - WAIT_LIMIT <= self.chosen_at && self.chosen_at < start);
+            // So a reading up to a second older than that one, which arrived late, as when a worker reads the clock before taking the generator's lock, leaves the tick within a second, and one older still means the clock stepped back.
+            if time.saturating_add(WAIT_LIMIT) >= self.chosen_at {
                 return Err(IssueError::NotBefore(start));
             }
         }

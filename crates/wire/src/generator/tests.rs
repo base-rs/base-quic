@@ -647,24 +647,23 @@ fn a_clock_stepped_back_hours_keeps_issuing() {
             Ok(20_001)
         );
     }
-    // A tick already issued on is issued on whatever the clock reads, and a reading less than a second before its start is not reported.
-    assert_eq!(
-        issue(&mut generator, at(20_000, 600), &mut random),
-        Ok(20_001)
-    );
+    // A tick already issued on is issued on whatever the clock reads, and a reading up to a second before its start is not reported.
+    for time in [at(20_000, 600), at(20_000, 0)] {
+        assert_eq!(issue(&mut generator, time, &mut random), Ok(20_001));
+    }
     assert_eq!(generator.clock_behind(), ClockBehind::default());
     // Three hours back: 200 identifiers on ticks 20,001 to 20,013, none repeated.
     let stepped = at(20_001 - 3 * 3600, 200);
-    let ticks: Vec<u64> = (0..198)
+    let ticks: Vec<u64> = (0..197)
         .map(|_| issue(&mut generator, stepped, &mut random).unwrap())
         .collect();
     assert!(ticks.is_sorted());
-    assert_eq!((ticks[0], ticks[197]), (20_001, 20_013));
+    assert_eq!((ticks[0], ticks[196]), (20_001, 20_013));
     let largest = at(20_013, 0) - stepped;
     assert_eq!(
         generator.clock_behind(),
         ClockBehind {
-            count: 198,
+            count: 197,
             largest
         }
     );
@@ -676,7 +675,7 @@ fn a_clock_stepped_back_hours_keeps_issuing() {
     assert_eq!(
         generator.clock_behind(),
         ClockBehind {
-            count: 199,
+            count: 198,
             largest
         }
     );
@@ -685,7 +684,7 @@ fn a_clock_stepped_back_hours_keeps_issuing() {
         issue(&mut generator, at(20_014, 100), &mut random),
         Ok(20_014)
     );
-    assert_eq!(generator.clock_behind().count, 199);
+    assert_eq!(generator.clock_behind().count, 198);
 }
 
 /// A tick not yet issued on is waited for while it starts at most a second after the latest reading the generator trusts: a reading up to a second older than the one the tick was chosen from arrived late, as one a worker took before the generator's lock, while an older one means the clock stepped back, and is issued on.
@@ -738,19 +737,31 @@ fn a_late_reading_waits_and_a_step_back_issues() {
         42
     );
     assert_eq!(generator.clock_behind(), ClockBehind::default());
-    // A tick renewed behind the clock, starting 1.5 s after the reading it was chosen from, is issued on: only a tick within a second waits.
+    // A late reading that itself renews the tick still waits: the old tick's start, 41 s, is a reading the generator has had.
+    let (mut generator, _) = started(&codec, server_id, at(40, 0), &mut random);
+    generator.nonces = NonceSequence::timed(random_key(&mut random), 0, 41, TICK_BITS, at(40, 0));
+    assert_eq!(
+        tick(generator.issue(&[], at(41, 50), &mut random).unwrap()),
+        41
+    );
+    assert_eq!(
+        generator.issue(&[], at(40, 700), &mut random),
+        Err(IssueError::NotBefore(at(42, 0)))
+    );
+    assert_eq!(generator.clock_behind(), ClockBehind::default());
+    // A tick renewed on a reading more than a second before the old tick's start is renewed behind the clock, and issued on 2.1 s ahead of it: only a tick within a second waits.
     let (mut generator, start) = started(&codec, server_id, at(40, 0), &mut random);
     generator.nonces = NonceSequence::timed(random_key(&mut random), 0, 41, TICK_BITS, at(40, 0));
     assert_eq!(tick(generator.issue(&[], start, &mut random).unwrap()), 41);
     assert_eq!(
-        tick(generator.issue(&[], at(40, 500), &mut random).unwrap()),
+        tick(generator.issue(&[], at(39, 900), &mut random).unwrap()),
         42
     );
     assert_eq!(
         generator.clock_behind(),
         ClockBehind {
             count: 1,
-            largest: Duration::from_millis(1500)
+            largest: Duration::from_millis(2100)
         }
     );
 }
