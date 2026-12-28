@@ -83,6 +83,17 @@ impl<'a> Header<'a> {
     }
 }
 
+impl<'a> Header<'a> {
+    /// The bytes from the destination identifier to the end of those parsed.
+    #[inline]
+    pub(crate) fn destination_onward(&self) -> &'a [u8] {
+        match self {
+            Header::Long(header) => &header.packet[6..],
+            Header::Short(header) => &header.packet[1..],
+        }
+    }
+}
+
 /// A long header's version-independent fields.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LongHeader<'a> {

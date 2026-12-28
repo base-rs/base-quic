@@ -19,6 +19,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "routing"
+path = "fuzz_targets/routing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "var_int"
 path = "fuzz_targets/var_int.rs"
 test = false
