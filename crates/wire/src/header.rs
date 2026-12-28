@@ -221,6 +221,12 @@ impl<'a> ShortHeader<'a> {
         1 + self.destination_size
     }
 
+    /// The latency spin bit of a QUIC version 1 or 2 short header, which header protection leaves readable ([RFC 9000 §17.4](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.4)).
+    #[inline]
+    pub fn spin_bit(&self) -> bool {
+        self.first_octet() & 0x20 != 0
+    }
+
     /// The bytes after the destination identifier, to the end of the bytes parsed.
     #[inline]
     pub fn remainder(&self) -> &'a [u8] {
