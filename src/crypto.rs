@@ -11,7 +11,7 @@
 //!
 //! # Discarding keys
 //!
-//! Keys are discarded on the schedule of [RFC 9001 §4.9](https://www.rfc-editor.org/rfc/rfc9001.html#section-4.9). A client discards its Initial keys when it first seals a Handshake packet, so it seals a datagram's Initial packet before its Handshake packet. A server discards them when a Handshake packet first opens. Both discard the Handshake keys when the handshake is confirmed: a server when its handshake completes, a client when the connection calls [`confirm_handshake`](Crypto::confirm_handshake) on receiving `HANDSHAKE_DONE`. Since [`seal`](Crypto::seal), [`open`](Crypto::open) and [`receive_crypto`](Crypto::receive_crypto) discard keys as they go, the connection checks [`has_keys`](Crypto::has_keys) after them to discard a level's recovery state too. After a Retry, or a compatible version negotiation, a client replaces its Initial keys through [`replace_initial_keys`](Crypto::replace_initial_keys) (§5.2).
+//! Keys are discarded on the schedule of [RFC 9001 §4.9](https://www.rfc-editor.org/rfc/rfc9001.html#section-4.9). A client discards its Initial keys when it first seals a Handshake packet, so it seals a datagram's Initial packet before its Handshake packet. A server discards them when a Handshake packet first opens. Both discard the Handshake keys when the handshake is confirmed: a server when its handshake completes, a client when the connection calls [`confirm_handshake`](Crypto::confirm_handshake) on receiving `HANDSHAKE_DONE`. Since [`seal`](Crypto::seal), [`open`](Crypto::open) and [`receive_crypto`](Crypto::receive_crypto) discard keys as they go, the connection checks [`has_keys`](Crypto::has_keys) after them to discard a level's recovery state too. After a Retry a client replaces its Initial keys through [`replace_initial_keys`](Crypto::replace_initial_keys) (§5.2), as either endpoint does after a compatible version negotiation.
 //!
 //! # Key updates
 //!
@@ -289,7 +289,7 @@ impl<S: QuicSession> Crypto<S> {
         Ok(Some(HandshakeData { level, offset }))
     }
 
-    /// Replaces the Initial keys, as a client does after a Retry, or a compatible version negotiation, with those the provider gives for the new destination connection identifier or version (RFC 9001 §5.2). Keys already discarded stay discarded.
+    /// Replaces the Initial keys with those the provider gives for a new destination connection identifier or version, as a client does after a Retry (RFC 9001 §5.2), and either endpoint after a compatible version negotiation (RFC 9368). Keys already discarded stay discarded.
     pub fn replace_initial_keys(&mut self, keys: SessionKeys<S>) {
         if self.initial.is_some() {
             self.initial = Some(keys);

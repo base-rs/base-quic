@@ -256,3 +256,13 @@ fn a_frame_in_order_may_be_larger_than_the_window() {
     ];
     assert_eq!(receive(&data, &frames), data);
 }
+
+#[test]
+fn a_frame_in_order_more_than_twice_the_window_past_its_ring_position_releases_only_the_ring() {
+    let data = stream(3 * CRYPTO_BUFFER_SIZE_LIMIT);
+    let frames = [(0, 100), (200, 10), (100, 2 * CRYPTO_BUFFER_SIZE_LIMIT)];
+    assert_eq!(
+        receive(&data, &frames),
+        data[..100 + 2 * CRYPTO_BUFFER_SIZE_LIMIT]
+    );
+}
