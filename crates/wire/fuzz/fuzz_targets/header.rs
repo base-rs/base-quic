@@ -15,11 +15,11 @@ enum Model<'a> {
     Short(u8, &'a [u8], usize),
 }
 
-fn take<'a>(input: &mut &'a [u8], count: usize) -> Result<&'a [u8], HeaderError> {
-    if input.len() < count {
+fn take<'a>(input: &mut &'a [u8], size: usize) -> Result<&'a [u8], HeaderError> {
+    if input.len() < size {
         return Err(HeaderError::Truncated);
     }
-    let (taken, rest) = input.split_at(count);
+    let (taken, rest) = input.split_at(size);
     *input = rest;
     Ok(taken)
 }
@@ -37,7 +37,13 @@ fn model(packet: &[u8], short_size: Option<usize>) -> Result<Model<'_>, HeaderEr
     let destination = take(&mut input, usize::from(destination_size))?;
     let source_size = take(&mut input, 1)?[0];
     let source = take(&mut input, usize::from(source_size))?;
-    Ok(Model::Long(first, version, destination, source, packet.len() - input.len()))
+    Ok(Model::Long(
+        first,
+        version,
+        destination,
+        source,
+        packet.len() - input.len(),
+    ))
 }
 
 fuzz_target!(|input: &[u8]| {
@@ -53,12 +59,28 @@ fuzz_target!(|input: &[u8]| {
     let expected = model(packet, short_size);
     match (parsed, expected) {
         (Ok(Header::Long(header)), Ok(Model::Long(first, version, destination, source, size))) => {
-            assert_eq!((header.first_octet(), header.version(), header.destination(), header.source(), header.header_size()), (first, Version(version), destination, source, size));
+            assert_eq!(
+                (
+                    header.first_octet(),
+                    header.version(),
+                    header.destination(),
+                    header.source(),
+                    header.header_size()
+                ),
+                (first, Version(version), destination, source, size)
+            );
             assert_eq!(header.remainder(), &packet[size..]);
             assert_eq!(header.packet(), packet);
         }
         (Ok(Header::Short(header)), Ok(Model::Short(first, destination, size))) => {
-            assert_eq!((header.first_octet(), header.destination(), header.header_size()), (first, destination, size));
+            assert_eq!(
+                (
+                    header.first_octet(),
+                    header.destination(),
+                    header.header_size()
+                ),
+                (first, destination, size)
+            );
             assert_eq!(header.remainder(), &packet[size..]);
         }
         (Err(error), Err(expected)) => assert_eq!(error, expected),

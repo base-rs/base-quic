@@ -7,7 +7,7 @@ use core::{fmt, ops::Deref};
 
 /// A connection identifier of at most [`SIZE_LIMIT`](Self::SIZE_LIMIT) bytes, the limit of QUIC versions 1 and 2, held inline.
 ///
-/// Identifiers received from a peer may be empty; those an endpoint issues never are. Ordering, equality and hashing are those of the bytes.
+/// Identifiers may be empty, when an endpoint chooses not to be addressed by one ([RFC 9000 §5.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-5.1)). Ordering, equality and hashing are those of the bytes.
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ConnectionId {
     // Bytes past `size` are zero, so the derived comparisons agree with those of the slices.

@@ -17,10 +17,13 @@ impl<'a> VersionNegotiation<'a> {
     ///
     /// # Errors
     ///
-    /// [`VersionNegotiationError::OtherVersion`] if the header's version is not 0, and [`VersionNegotiationError::PartialVersion`] if the bytes after it are not a whole number of versions.
+    /// [`VersionNegotiationError::OtherVersion`] if the header's version is not 0, [`VersionNegotiationError::NoVersions`] if no version follows it, and [`VersionNegotiationError::PartialVersion`] if the bytes after it are not a whole number of versions. RFC 8999 §6 requires the last two to be ignored.
     pub fn parse(header: LongHeader<'a>) -> Result<Self, VersionNegotiationError> {
         if header.version() != Version::NEGOTIATION {
             return Err(VersionNegotiationError::OtherVersion);
+        }
+        if header.remainder().is_empty() {
+            return Err(VersionNegotiationError::NoVersions);
         }
         if !header.remainder().len().is_multiple_of(4) {
             return Err(VersionNegotiationError::PartialVersion);
@@ -38,7 +41,7 @@ impl<'a> VersionNegotiation<'a> {
         self.header.source()
     }
 
-    /// The versions listed, in order, possibly including reserved versions and the version the client used.
+    /// The versions listed, in order, possibly including reserved versions. A client must discard a Version Negotiation packet that lists the version it chose ([RFC 9000 §6.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-6.2)).
     pub fn versions(&self) -> impl ExactSizeIterator<Item = Version> + 'a {
         self.header
             .remainder()
@@ -53,7 +56,7 @@ impl<'a> VersionNegotiation<'a> {
         7 + destination_size + source_size + 4 * version_count
     }
 
-    /// Writes a Version Negotiation packet at the start of `output`, returning its size, or `None`, writing nothing, if `output` is too short or an identifier is longer than 255 bytes.
+    /// Writes a Version Negotiation packet at the start of `output`, returning its size, or `None`, writing nothing, if `output` is too short, an identifier is longer than 255 bytes, or `versions` is empty, since a packet without versions is ignored.
     ///
     /// The low seven bits of `unused` fill the first octet after the header form bit; RFC 9000 asks servers to set its most significant, `0x40`, where QUIC shares a port with other protocols, and the rest arbitrarily, so pass random bits with `0x40` set. Include a [reserved version](Version::reserved) in `versions` so that clients keep ignoring versions they do not know.
     pub fn encode(
@@ -65,6 +68,9 @@ impl<'a> VersionNegotiation<'a> {
     ) -> Option<usize> {
         let destination_size = u8::try_from(destination.len()).ok()?;
         let source_size = u8::try_from(source.len()).ok()?;
+        if versions.is_empty() {
+            return None;
+        }
         let size = Self::size(destination.len(), source.len(), versions.len());
         let output = output.get_mut(..size)?;
         output[0] = 0x80 | unused;
@@ -86,7 +92,7 @@ impl<'a> VersionNegotiation<'a> {
         Some(size)
     }
 
-    /// Writes the Version Negotiation packet that answers `received`, at the start of `output`: its destination identifier is the received source identifier and its source identifier the received destination identifier, as RFC 9000 §6.1 requires. Returns its size, or `None` if `output` is too short.
+    /// Writes the Version Negotiation packet that answers `received`, at the start of `output`: its destination identifier is the received source identifier and its source identifier the received destination identifier, as [RFC 8999 §6](https://www.rfc-editor.org/rfc/rfc8999.html#section-6) and [RFC 9000 §17.2.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2.1) require. Returns its size, or `None`, writing nothing, if `output` is too short or `versions` is empty.
     pub fn encode_answer(
         output: &mut [u8],
         received: &LongHeader<'_>,
@@ -108,6 +114,8 @@ impl<'a> VersionNegotiation<'a> {
 pub enum VersionNegotiationError {
     /// The header's version is not 0.
     OtherVersion,
+    /// No version follows the header.
+    NoVersions,
     /// The version list ends partway through a version.
     PartialVersion,
 }
@@ -116,6 +124,7 @@ impl fmt::Display for VersionNegotiationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             VersionNegotiationError::OtherVersion => "not a Version Negotiation packet",
+            VersionNegotiationError::NoVersions => "Version Negotiation lists no versions",
             VersionNegotiationError::PartialVersion => {
                 "Version Negotiation list ends within a version"
             }

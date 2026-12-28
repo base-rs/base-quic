@@ -61,15 +61,27 @@ fn refuses_what_it_cannot_write() {
     );
 }
 
+/// RFC 8999 §6: an endpoint must ignore a Version Negotiation packet without versions, so none is written or read.
 #[test]
-fn an_empty_list_is_valid() {
-    let mut output = [0u8; 7];
+fn an_empty_list_is_refused() {
+    let mut output = [0xaau8; 11];
     assert_eq!(
         VersionNegotiation::encode(&mut output, &[], &[], &[], 0x40),
-        Some(7)
+        None
     );
-    let answer = VersionNegotiation::parse(parse_long(&output)).unwrap();
-    assert_eq!(answer.versions().next(), None);
+    assert!(
+        output.iter().all(|&byte| byte == 0xaa),
+        "nothing is written"
+    );
+    let empty = [0x80, 0, 0, 0, 0, 0, 0];
+    assert_eq!(
+        VersionNegotiation::parse(parse_long(&empty)),
+        Err(VersionNegotiationError::NoVersions)
+    );
+    assert_eq!(
+        format!("{}", VersionNegotiationError::NoVersions),
+        "Version Negotiation lists no versions"
+    );
 }
 
 #[test]

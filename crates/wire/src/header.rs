@@ -26,7 +26,7 @@ pub enum Header<'a> {
 impl<'a> Header<'a> {
     /// Parses the header at the start of `packet`.
     ///
-    /// A short header does not state the size of its destination identifier. `short_destination_size` is given the bytes after the first octet and returns that size, or `None` if it is not known: a router or server reads the codepoint in the identifier's first octet, and a client returns the fixed size of the identifiers it issues. It is not called for long headers.
+    /// A short header does not state the size of its destination identifier. `short_destination_size` is given the bytes after the first octet and returns that size, or `None` if it is not known; the bytes may be empty, so it must not index them unchecked: a router or server reads the codepoint in the identifier's first octet, and a client returns the fixed size of the identifiers it issues. It is not called for long headers.
     ///
     /// # Errors
     ///
@@ -137,6 +137,8 @@ impl<'a> LongHeader<'a> {
     }
 
     /// The packet's type, for QUIC versions 1 and 2, whose long headers carry it unprotected, or `None` for other versions.
+    ///
+    /// It does not check that the header is valid for those versions: an endpoint must still discard a packet whose fixed bit, `0x40` of the first octet, is clear, or whose identifiers are longer than 20 bytes ([RFC 9000 §17.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2)).
     #[inline]
     pub fn packet_type(&self) -> Option<LongPacketType> {
         let bits = self.first_octet() >> 4 & 0b11;

@@ -5,9 +5,9 @@ edition = "2024"
 rust-version = "1.92"
 license = "MIT"
 repository = "https://github.com/base-rs/base-quic"
-description = "QUIC's version-independent headers, variable-length integers, Version Negotiation and routable connection identifiers, without I/O"
+description = "QUIC's version-independent headers, variable-length integers, connection identifiers and Version Negotiation, without I/O"
 readme = "readme.md"
-keywords = ["quic", "quic-lb", "protocol", "no-std"]
+keywords = ["quic", "protocol", "no-std"]
 categories = ["network-programming", "no-std"]
 include = ["src/**", "/Cargo.toml", "/readme.md", "/license.md"]
 
