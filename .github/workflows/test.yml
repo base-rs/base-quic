@@ -70,6 +70,9 @@ jobs:
   no-std:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      # aes enables the `aes` target feature on this soft-float target, which rustc will reject (rust-lang/rust#117938); its software backend needs none.
+      RUSTFLAGS: --cfg aes_backend="soft"
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2

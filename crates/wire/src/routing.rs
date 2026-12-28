@@ -61,6 +61,8 @@ pub const fn is_unroutable(first_octet: u8) -> bool {
 }
 
 /// How the server identifier is hidden from observers.
+///
+/// Equality compares keys in variable time; nothing compares a key with one an attacker chooses.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum ServerIdProtection {
     /// Encrypted with AES-128 under this key, so that only the router and servers can read it or link identifiers of one connection.
@@ -90,7 +92,7 @@ pub struct RoutingConfiguration {
     pub server_id_size: usize,
     /// The size of the nonce, at least 4 bytes; with the server identifier, at most 19.
     pub nonce_size: usize,
-    /// The size of the bytes a server appends for its own use, which every server of the configuration appends alike. A router that does not know it may give 0.
+    /// The size of the bytes a server appends for its own use, which every server of the configuration appends alike. A router that does not know it may give 0, and then reads short headers' destination identifiers as their routable prefix alone, which routes the same.
     pub server_use_size: usize,
     /// Whether the first octet's five least significant bits hold the size of the rest of the identifier, rather than random bits.
     pub self_described_size: bool,
@@ -526,12 +528,14 @@ impl ConnectionIdCodecs {
     }
 
     /// The server identifier of `connection_id`, or `None` if it has no configuration in use or is too short for its configuration.
+    ///
+    /// Any identifier of a configured codepoint decodes, including the random one a client chooses for its first Initial, so the result is untrusted: the caller checks that it names a server in use and otherwise routes as for an identifier that does not decode (QUIC-LB §4.1).
     #[inline]
     pub fn server_id(&self, connection_id: &[u8]) -> Option<ServerId> {
         self.codec(connection_id)?.server_id(connection_id)
     }
 
-    /// The server identifier of the packet whose header is `header`, a router's work for every packet: [`server_id`](Self::server_id) of its destination identifier, read with the bytes after it so that whole blocks can be loaded.
+    /// The server identifier of the packet whose header is `header`, a router's work for every packet: [`server_id`](Self::server_id) of its destination identifier, read with the bytes after it so that whole blocks can be loaded. Like that, the result is untrusted until checked against the servers in use.
     #[inline]
     pub fn route(&self, header: &Header<'_>) -> Option<ServerId> {
         let destination = header.destination();
@@ -542,14 +546,15 @@ impl ConnectionIdCodecs {
         codec.server_id(header.destination_onward())
     }
 
-    /// The size of an identifier from its first octet, the first of `connection_id`, for reading short headers: that of its configuration, or for an unroutable identifier the size it describes. Returns `None` for an empty slice or a codepoint not in use.
+    /// The size of an identifier from its first octet, the first of `connection_id`, for reading short headers: that of its configuration, or for an unroutable identifier the size it describes. Returns `None` for an empty slice, a codepoint not in use, or an unroutable identifier describing more than [`ConnectionId::SIZE_LIMIT`](crate::ConnectionId::SIZE_LIMIT) bytes, which versions 1 and 2 do not allow.
     ///
     /// Pass it to [`Header::parse`](crate::Header::parse) as `|rest| codecs.connection_id_size(rest)`.
     #[inline]
     pub fn connection_id_size(&self, connection_id: &[u8]) -> Option<usize> {
         let &first_octet = connection_id.first()?;
         if is_unroutable(first_octet) {
-            return Some(1 + usize::from(first_octet & LOW_BITS));
+            let size = 1 + usize::from(first_octet & LOW_BITS);
+            return (size <= crate::ConnectionId::SIZE_LIMIT).then_some(size);
         }
         self.codec(connection_id)
             .map(ConnectionIdCodec::connection_id_size)

@@ -6,6 +6,10 @@ use super::{
     RoutingConfigurationError, ServerIdProtection, is_unroutable,
 };
 use crate::{Header, ServerId};
+use aes::{
+    Aes128,
+    cipher::{BlockCipherEncrypt, KeyInit},
+};
 use std::{format, vec::Vec};
 
 fn hex(text: &str) -> Vec<u8> {
@@ -35,8 +39,9 @@ fn configuration(
     }
 }
 
-/// Checks one vector of QUIC-LB, whose first octets describe the size; the codepoint bits of the last vector of Appendix B.2 disagree with its stated configuration, so only the size bits are compared.
-fn check_vector(
+/// Checks one vector of QUIC-LB, whose first octets describe the size. The codepoint bits of the last vector of Appendix B.2 disagree with its stated configuration, so for it, with `whole_first_octet` false, only the size bits are compared.
+fn check_vector_with(
+    whole_first_octet: bool,
     codepoint: u8,
     protection: ServerIdProtection,
     server_id: &str,
@@ -56,7 +61,11 @@ fn check_vector(
     let server_id = ServerId::new(&server_id).unwrap();
     let identifier = codec.encode(&server_id, &nonce, 0, &[]).unwrap();
     assert_eq!(identifier.len(), expected.len());
-    assert_eq!(identifier[0], codepoint << 5 | (expected[0] & 0x1f));
+    if whole_first_octet {
+        assert_eq!(identifier[0], expected[0]);
+    } else {
+        assert_eq!(identifier[0] & 0x1f, expected[0] & 0x1f);
+    }
     assert_eq!(identifier[1..], expected[1..]);
     assert_eq!(codec.server_id(&expected), Some(server_id));
     let plaintext = codec.decode(&expected).unwrap();
@@ -64,9 +73,19 @@ fn check_vector(
     assert_eq!(plaintext.nonce(), nonce);
 }
 
+fn check_vector(
+    codepoint: u8,
+    protection: ServerIdProtection,
+    server_id: &str,
+    nonce: &str,
+    expected: &str,
+) {
+    check_vector_with(true, codepoint, protection, server_id, nonce, expected);
+}
+
 #[test]
 fn matches_the_four_pass_example() {
-    // QUIC-LB §5.4.2.4, whose tenth step misprints the AES output it then uses correctly.
+    // QUIC-LB §5.4.2.4, whose tenth step misprints the operand it XORs as `b3e4357c` for the AES output `b334357c` printed above it, while its result is right. The decryption pseudocode of §5.5.2 also clears `left_1` where it means `right_1`.
     check_vector(
         0,
         ServerIdProtection::Encrypted(key("fdf726a9893ec05c0632d3956680baf0")),
@@ -95,7 +114,8 @@ fn matches_the_encrypted_vectors() {
         "ee080dbf48c0d1e5",
         "504dd2d05a7b0de9b2b9907afb5ecf8cc3",
     );
-    check_vector(
+    check_vector_with(
+        false,
         3,
         protection,
         "ed793a51d49b8f5fab",
@@ -184,7 +204,7 @@ fn every_size_round_trips() {
 
 #[test]
 fn encryption_changes_every_nonce_bit_of_the_identifier() {
-    // Flipping one nonce bit flips about half the ciphertext's bits, not just the bit itself, and never leaves the server identifier's bytes in place.
+    // Flipping one nonce bit flips about half the ciphertext's bits, not just the bit itself, and changes the bytes where the server identifier's plaintext sits.
     let codec = ConnectionIdCodec::new(configuration(
         0,
         3,
@@ -204,6 +224,7 @@ fn encryption_changes_every_nonce_bit_of_the_identifier() {
             .map(|(a, b)| (a ^ b).count_ones())
             .sum();
         assert!(changed >= 8, "bit {bit} changed only {changed} bits");
+        assert_ne!(base[1..4], other[1..4], "bit {bit}");
         assert_eq!(codec.server_id(&other), Some(server_id));
     }
 }
@@ -351,6 +372,9 @@ fn codecs_are_found_by_codepoint() {
     assert_eq!(codecs.connection_id_size(&[]), None);
     assert_eq!(codecs.server_id(&[]), None);
     assert_eq!(codecs.connection_id_size(&[0xe7, 0, 0]), Some(8));
+    // Unroutable identifiers may describe up to 32 bytes, but versions 1 and 2 allow 20.
+    assert_eq!(codecs.connection_id_size(&[0xf3]), Some(20));
+    assert_eq!(codecs.connection_id_size(&[0xf4]), None);
     assert_eq!(codecs.server_id(&[0xe7; 8]), None);
     assert!(format!("{:?}", ConnectionIdCodecs::default()).starts_with("ConnectionIdCodecs"));
 }
@@ -422,4 +446,110 @@ fn routes_packets_by_their_destination() {
         codecs.route(&Header::parse(&unknown, |_| None).unwrap()),
         None
     );
+}
+
+/// QUIC-LB §5.4 as the draft writes it, byte by byte, with no code shared with the codec: AES-128-ECB of the whole block at 16 bytes, and otherwise four passes over halves, clearing the shared nibble of odd sizes after each.
+fn reference_encrypt(key: &[u8; 16], plaintext: &[u8]) -> Vec<u8> {
+    let aes = Aes128::new(key.into());
+    let encrypt = |block: [u8; 16]| -> [u8; 16] {
+        let mut block = block.into();
+        aes.encrypt_block(&mut block);
+        block.into()
+    };
+    let size = plaintext.len();
+    if size == 16 {
+        return encrypt(plaintext.try_into().unwrap()).to_vec();
+    }
+    let half = size.div_ceil(2);
+    let odd = size % 2 == 1;
+    let mut left = plaintext[..half].to_vec();
+    let mut right = plaintext[size - half..].to_vec();
+    let clear = |left: &mut Vec<u8>, right: &mut Vec<u8>| {
+        if odd {
+            left[half - 1] &= 0xf0;
+            right[0] &= 0x0f;
+        }
+    };
+    clear(&mut left, &mut right);
+    let expand = |pass: u8, input: &[u8]| {
+        let mut block = [0u8; 16];
+        block[..input.len()].copy_from_slice(input);
+        block[14] = size as u8;
+        block[15] = pass;
+        block
+    };
+    for pass in 1..=4u8 {
+        if pass % 2 == 1 {
+            let result = encrypt(expand(pass, &left));
+            right
+                .iter_mut()
+                .zip(&result)
+                .for_each(|(byte, mask)| *byte ^= mask);
+        } else {
+            let result = encrypt(expand(pass, &right));
+            left.iter_mut()
+                .zip(&result)
+                .for_each(|(byte, mask)| *byte ^= mask);
+        }
+        clear(&mut left, &mut right);
+    }
+    if odd {
+        left[half - 1] |= right[0];
+        left.extend_from_slice(&right[1..]);
+    } else {
+        left.extend_from_slice(&right);
+    }
+    left
+}
+
+/// Every plaintext size and every division of it between server identifier and nonce, against the reference rather than the codec's own inverse.
+#[test]
+fn matches_a_byte_wise_reference_at_every_size() {
+    let mut bytes = Bytes(0x0123_4567_89ab_cdef);
+    for size in 5..=19 {
+        for server_id_size in 1..=size - 4 {
+            for _ in 0..4 {
+                let mut key = [0u8; 16];
+                bytes.fill(&mut key);
+                let mut plaintext = [0u8; 19];
+                bytes.fill(&mut plaintext[..size]);
+                let plaintext = &plaintext[..size];
+                let codec = ConnectionIdCodec::new(configuration(
+                    1,
+                    server_id_size,
+                    size - server_id_size,
+                    ServerIdProtection::Encrypted(key),
+                ))
+                .unwrap();
+                let server_id = ServerId::new(&plaintext[..server_id_size]).unwrap();
+                let identifier = codec
+                    .encode(&server_id, &plaintext[server_id_size..], 0, &[])
+                    .unwrap();
+                assert_eq!(
+                    identifier[1..],
+                    reference_encrypt(&key, plaintext),
+                    "size {size}, server identifier {server_id_size}"
+                );
+                assert_eq!(codec.server_id(&identifier), Some(server_id));
+            }
+        }
+    }
+}
+
+/// A router may divide the plaintext differently from its servers, as long as the sizes sum alike (QUIC-LB §5.3): it then reads a prefix of their server identifiers, here to choose a host whose servers share it.
+#[test]
+fn a_router_reads_a_prefix_of_a_longer_server_identifier() {
+    for protection in [
+        ServerIdProtection::Encrypted([0x24; 16]),
+        ServerIdProtection::ClearText,
+    ] {
+        let server = ConnectionIdCodec::new(configuration(2, 3, 4, protection)).unwrap();
+        let router = ConnectionIdCodec::new(configuration(2, 2, 5, protection)).unwrap();
+        let server_id = ServerId::new(&[0xa1, 0xb2, 0xc3]).unwrap();
+        let identifier = server.encode(&server_id, &[9, 8, 7, 6], 0, &[]).unwrap();
+        assert_eq!(
+            router.server_id(&identifier),
+            Some(ServerId::new(&[0xa1, 0xb2]).unwrap())
+        );
+    }
 }

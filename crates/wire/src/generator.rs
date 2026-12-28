@@ -13,8 +13,8 @@ use aes::{
 };
 use core::fmt;
 
-/// The rounds of the permutation that turns a count into a nonce; more than the four after which a Feistel network is a strong permutation, since its output may be seen in clear text.
-const PERMUTATION_ROUNDS: u8 = 8;
+/// The rounds of the permutation that turns a count into a nonce. Four make a Feistel network a strong pseudorandom permutation only asymptotically, and halves here may be as small as 15 bits, so it takes eight, in the spirit of small-domain format-preserving encryption such as FF1, since its output may be seen in clear text.
+const PERMUTATION_ROUND_COUNT: u8 = 8;
 
 /// Issues a server's routable identifiers under one configuration, never repeating a nonce.
 ///
@@ -22,9 +22,9 @@ const PERMUTATION_ROUNDS: u8 = 8;
 ///
 /// # Uniqueness between generators
 ///
-/// The guarantee holds for one generator, which is why an endpoint keeps one for each configuration it issues under, shared by its workers. QUIC-LB forbids reusing a nonce under a server identifier and key at all ([§8.6](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-8.6)), which also covers an endpoint restarted with the same server identifier while the key is unchanged. Two generators with the same server identifier and key share only the independence of their random permutation keys: if they issue `n₁` and `n₂` identifiers from a nonce space of `2^b` counts, they repeat about `n₁ n₂ / 2^b` nonces. `b` is `8 × min(nonce size, 8) − 1`: 31 bits for a 4-byte nonce, where a million identifiers before and after a restart repeat about 470, and 63 bits from 8 bytes, where they repeat about 10⁻⁷. A repeated identifier lets whoever held it first reset the connection now holding it with their copy of its stateless reset token. The random source passed to [`new`](Self::new) must therefore be unpredictable and differ for every instance; a seeded source, as in a simulation, repeats every nonce when its seed repeats.
+/// The guarantee holds for one generator, which is why an endpoint keeps one for each configuration it issues under, which its workers share behind a lock, since issuing takes `&mut self`. QUIC-LB forbids reusing a nonce under a server identifier and key at all ([§8.6](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-8.6)), which also covers an endpoint restarted with the same server identifier while the key is unchanged. Two generators with the same server identifier and key share only the independence of their random permutation keys: if they issue `n₁` and `n₂` identifiers from a nonce space of `2^b` counts, they repeat about `n₁ n₂ / 2^b` nonces, with `b` at least `8 × min(nonce size, 8) − 1`, more where nonce bytes beyond eight are random: 31 bits for a 4-byte nonce, where a million identifiers before and after a restart repeat about 470, and 63 bits from 8 bytes, where they repeat about 10⁻⁷. A repeated identifier lets whoever held it first reset the connection now holding it with their copy of its stateless reset token. The random source passed to [`new`](Self::new) must therefore be unpredictable and differ for every instance; a seeded source, as in a simulation, repeats every nonce when its seed repeats.
 ///
-/// The most significant bit of every nonce is clear: identifiers with it set are left to a router that issues them on a server's behalf, as a Retry service does.
+/// The most significant bit of every nonce is clear: identifiers with it set are left to a router that issues them on a server's behalf, as a Retry service does. The routing design reserves it only for codepoints with Retry offload; until configurations say which those are, it is reserved on every codepoint, halving the nonce space.
 pub struct ConnectionIdGenerator {
     codec: ConnectionIdCodec,
     server_id: ServerId,
@@ -199,7 +199,7 @@ impl BlockCipherEncClosure for Permutation<'_> {
         let right_mask = (1 << right_bits) - 1;
         let mut left = *self.value >> right_bits;
         let mut right = *self.value & right_mask;
-        for number in 0..PERMUTATION_ROUNDS {
+        for number in 0..PERMUTATION_ROUND_COUNT {
             if number % 2 == 0 {
                 left ^= round(number, right) & left_mask;
             } else {

@@ -8,4 +8,6 @@ QUIC's formats that need no keys or connection state, shared by Base's QUIC endp
 cargo add base-quic-wire
 ```
 
+On targets without hardware floating point, such as `x86_64-unknown-none`, build with `RUSTFLAGS='--cfg aes_backend="soft"'`, which selects the `aes` crate's software backend.
+
 The interface is experimental.

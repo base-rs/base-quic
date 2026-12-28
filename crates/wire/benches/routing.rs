@@ -94,13 +94,17 @@ fn issue(iterations: u64) -> f64 {
 }
 
 fn main() {
+    // `cargo bench` passes `--bench`; `cargo test --all-targets` runs this too, briefly, without it.
+    let benchmarking = std::env::args().any(|argument| argument == "--bench");
     let arguments: Vec<String> = std::env::args()
         .skip(1)
         .filter(|argument| argument != "--bench")
         .collect();
     let iterations = arguments
         .get(1)
-        .map_or(10_000_000, |count| count.parse().unwrap());
+        .map_or(if benchmarking { 10_000_000 } else { 1000 }, |count| {
+            count.parse().unwrap()
+        });
     for &(name, server_id_size, nonce_size, encrypted) in &CASES {
         if arguments.first().is_none_or(|case| case == name) {
             println!(
