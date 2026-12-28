@@ -6,6 +6,8 @@
 //! - [`VarInt`]: variable-length integers ([RFC 9000 §16](https://www.rfc-editor.org/rfc/rfc9000.html#section-16)).
 //! - [`Header`]: the version-independent long and short headers of [RFC 8999](https://www.rfc-editor.org/rfc/rfc8999.html), read from borrowed bytes.
 //! - [`VersionNegotiation`]: Version Negotiation packets, read and written into the caller's buffer.
+//! - [`LongPacket`]: the fields of QUIC version 1 and 2 long headers that header protection leaves readable, with the token and the length that bounds coalesced packets, and [`LongHeaderFields`] and [`ShortHeaderFields`] for senders.
+//! - [`PacketNumber`]: packet numbers, truncated for sending and recovered on receipt.
 //! - [`ConnectionId`] and [`Version`].
 //! - Routable connection identifiers ([QUIC-LB](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html)): [`ConnectionIdGenerator`] issues them for a server, and [`ConnectionIdCodecs::route`] reads the server identifier back for a router, with the configurations in use indexed by [`Codepoint`].
 //!
@@ -78,6 +80,8 @@ mod connection_id;
 mod generator;
 mod header;
 mod hex;
+mod long_packet;
+mod packet_number;
 mod random;
 mod routing;
 mod server_id;
@@ -90,6 +94,11 @@ pub use generator::{ConnectionIdGenerator, GeneratorError, IssueError, Remaining
 pub use header::{
     Header, HeaderError, LongHeader, LongPacketType, MINIMUM_INITIAL_DATAGRAM_SIZE, ShortHeader,
 };
+pub use long_packet::{
+    LongHeaderFields, LongHeaderLayout, LongPacket, LongPacketError, RETRY_INTEGRITY_TAG_SIZE,
+    ShortHeaderFields,
+};
+pub use packet_number::{PacketNumber, PacketNumberError};
 pub use random::RandomSource;
 #[cfg(feature = "getrandom")]
 pub use random::SystemRandom;

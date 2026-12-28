@@ -19,6 +19,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "long_packet"
+path = "fuzz_targets/long_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "packet_number"
+path = "fuzz_targets/packet_number.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "routing"
 path = "fuzz_targets/routing.rs"
 test = false
