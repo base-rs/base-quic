@@ -139,6 +139,18 @@ fn every_parameter_round_trips() {
         Some(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 443))
     );
     assert_eq!(address.ipv6, None);
+    // An IPv4 address of zeros with a port, or a port of 0 with an address, is written and reads back.
+    for ipv4 in [
+        SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 443),
+        SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 0),
+    ] {
+        let parameters = preferred(Some(ipv4), None);
+        let size = parameters.encode(&mut output).unwrap();
+        assert_eq!(
+            TransportParameters::parse(&output[..size], Role::Server),
+            Ok(parameters)
+        );
+    }
     // A `max_datagram_frame_size` of 0 receives no DATAGRAM frames, as leaving it out does.
     assert_eq!(
         TransportParameters::parse(&hex("200100"), Role::Client),

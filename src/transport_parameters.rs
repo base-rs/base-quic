@@ -244,7 +244,7 @@ impl TransportParameters {
         Ok(())
     }
 
-    /// Writes the parameters at the start of `output`, leaving out those at their defaults, and returns their size, or `None` if they do not fit or a value is out of the range `parse` accepts. On `None`, part of them may have been written.
+    /// Writes the parameters at the start of `output`, leaving out those at their defaults, and returns their size, or `None` if they do not fit or a value is one `parse` would refuse or read back differently. On `None`, part of them may have been written.
     pub fn encode(&self, output: &mut [u8]) -> Option<usize> {
         // Out-of-range values are refused, so that what is written always reads back.
         if self.max_udp_payload_size < MAX_UDP_PAYLOAD_SIZE_FLOOR

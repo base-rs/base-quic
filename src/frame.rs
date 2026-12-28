@@ -742,7 +742,7 @@ impl<'a> Frame<'a> {
         )
     }
 
-    /// The frame's size when written, in bytes, assuming its values are in range.
+    /// The frame's size when written, in bytes, assuming [`encode`](Self::encode) would write it.
     pub fn encoded_size(&self) -> usize {
         let mut size = Sizer(0);
         self.write(&mut size);
