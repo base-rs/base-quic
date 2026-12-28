@@ -29,7 +29,7 @@ checksum = "cfb7c49f1aaa1cb10b0b2b6e141fd02748ca80203f76b384a74ed981f320be4b"
 [[package]]
 name = "base-endpoint"
 version = "0.8.0"
-source = "git+https://github.com/base-rs/base-endpoint?rev=7f93a773b84a3b75e72fbb6acba3a085e3e1fdda#7f93a773b84a3b75e72fbb6acba3a085e3e1fdda"
+source = "git+https://github.com/base-rs/base-endpoint?rev=6fe64773a7fcaeed484f3d4f33bc614da65c03ef#6fe64773a7fcaeed484f3d4f33bc614da65c03ef"
 dependencies = [
  "base-scheduler",
  "rustls-pki-types",

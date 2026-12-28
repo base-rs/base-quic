@@ -42,7 +42,7 @@ resolver = "3"
 
 [workspace.dependencies]
 # From git until a release of base-endpoint includes `tls::quic`; base-quic cannot be packaged until then, since crates.io's 0.8.0 lacks it.
-base-endpoint = { git = "https://github.com/base-rs/base-endpoint", rev = "7f93a773b84a3b75e72fbb6acba3a085e3e1fdda" }
+base-endpoint = { git = "https://github.com/base-rs/base-endpoint", rev = "6fe64773a7fcaeed484f3d4f33bc614da65c03ef" }
 
 # Tests run optimised at level 1: the statistical tests of identifier generators issue millions of identifiers, about six times faster than unoptimised.
 [profile.test]
