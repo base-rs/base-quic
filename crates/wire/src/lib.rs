@@ -7,8 +7,9 @@
 //! - [`Header`]: the version-independent long and short headers of [RFC 8999](https://www.rfc-editor.org/rfc/rfc8999.html), read from borrowed bytes.
 //! - [`VersionNegotiation`]: Version Negotiation packets, read and written into the caller's buffer.
 //! - [`ConnectionId`] and [`Version`].
+//! - Routable connection identifiers ([QUIC-LB](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html)): [`ConnectionIdGenerator`] issues them for a server, and [`ConnectionIdCodecs::route`] reads the server identifier back for a router, with the configurations in use indexed by [`Codepoint`].
 //!
-//! Nothing here performs I/O, allocates, or depends on a TLS implementation or scheduler, so it serves any I/O model.
+//! Nothing here performs I/O, allocates, or depends on a TLS implementation or scheduler, so it serves any I/O model. Randomness comes from a [`RandomSource`] the caller chooses: [`SystemRandom`] with the default `getrandom` feature, or a seeded one for deterministic simulation.
 //!
 //! ```
 //! use base_quic_wire::{Header, Version, VersionNegotiation};
@@ -25,6 +26,35 @@
 //! assert_eq!(answer.destination(), [9, 8, 7]);
 //! assert_eq!(answer.versions().next(), Some(Version::V1));
 //! ```
+//!
+//! A server and a router sharing a configuration:
+//!
+//! ```
+//! # #[cfg(feature = "getrandom")] {
+//! use base_quic_wire::{Codepoint, ConnectionIdCodec, ConnectionIdCodecs, ConnectionIdGenerator, Header, RoutingConfiguration, ServerId, ServerIdProtection, SystemRandom};
+//!
+//! let configuration = RoutingConfiguration {
+//!     codepoint: Codepoint::new(0).unwrap(),
+//!     server_id_size: 3,
+//!     nonce_size: 5,
+//!     server_use_size: 0,
+//!     self_described_size: false,
+//!     protection: ServerIdProtection::Encrypted([0x5c; 16]),
+//! };
+//! let server_id = ServerId::new(&[1, 2, 3]).unwrap();
+//! let codec = ConnectionIdCodec::new(configuration).unwrap();
+//! let mut generator = ConnectionIdGenerator::new(codec.clone(), server_id, &mut SystemRandom).unwrap();
+//! let identifier = generator.issue(&[], &mut SystemRandom).unwrap();
+//!
+//! let mut codecs = ConnectionIdCodecs::new();
+//! codecs.insert(codec);
+//! let mut packet = vec![0x40];
+//! packet.extend_from_slice(&identifier);
+//! packet.extend_from_slice(&[0; 32]);
+//! let header = Header::parse(&packet, |rest| codecs.connection_id_size(rest)).unwrap();
+//! assert_eq!(codecs.route(&header), Some(server_id));
+//! # }
+//! ```
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -34,15 +64,29 @@
 extern crate std;
 
 mod connection_id;
+mod generator;
 mod header;
+mod hex;
+mod random;
+mod routing;
+mod server_id;
 mod var_int;
 mod version;
 mod version_negotiation;
 
 pub use connection_id::{ConnectionId, ConnectionIdSizeError};
+pub use generator::{ConnectionIdGenerator, IssueError};
 pub use header::{
     Header, HeaderError, LongHeader, LongPacketType, MINIMUM_INITIAL_DATAGRAM_SIZE, ShortHeader,
 };
+pub use random::RandomSource;
+#[cfg(feature = "getrandom")]
+pub use random::SystemRandom;
+pub use routing::{
+    Codepoint, ConnectionIdCodec, ConnectionIdCodecs, Plaintext, RoutingConfiguration,
+    RoutingConfigurationError, ServerIdProtection, is_unroutable,
+};
+pub use server_id::ServerId;
 pub use var_int::{VarInt, VarIntRangeError};
 pub use version::Version;
 pub use version_negotiation::{VersionNegotiation, VersionNegotiationError};

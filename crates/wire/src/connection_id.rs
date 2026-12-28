@@ -37,6 +37,16 @@ impl ConnectionId {
         Some(identifier)
     }
 
+    /// Takes `bytes` whole, the identifier being its first `size`; the bytes after them must be zero.
+    #[inline]
+    pub(crate) fn from_parts(bytes: [u8; Self::SIZE_LIMIT], size: usize) -> Self {
+        debug_assert!(size <= Self::SIZE_LIMIT && bytes[size..].iter().all(|&byte| byte == 0));
+        Self {
+            bytes,
+            size: size as u8,
+        }
+    }
+
     /// The identifier's bytes.
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
@@ -74,11 +84,7 @@ impl TryFrom<&[u8]> for ConnectionId {
 
 impl fmt::Debug for ConnectionId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("ConnectionId(")?;
-        for byte in self.as_bytes() {
-            write!(formatter, "{byte:02x}")?;
-        }
-        formatter.write_str(")")
+        crate::hex::debug(formatter, "ConnectionId", self.as_bytes())
     }
 }
 
@@ -139,36 +145,6 @@ mod tests {
             .collect();
         assert_eq!(ordered, slices);
         assert_ne!(ConnectionId::new(&[0]), ConnectionId::new(&[]));
-    }
-
-    /// A sink that fails once it has accepted `writes` pieces.
-    struct FailingWriter {
-        writes: usize,
-    }
-
-    impl core::fmt::Write for FailingWriter {
-        fn write_str(&mut self, _: &str) -> core::fmt::Result {
-            self.writes = self.writes.checked_sub(1).ok_or(core::fmt::Error)?;
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn debug_passes_on_a_failing_sink() {
-        let identifier = ConnectionId::new(&[1, 2]).unwrap();
-        let mut counter = FailingWriter { writes: usize::MAX };
-        core::fmt::write(&mut counter, format_args!("{identifier:?}")).unwrap();
-        let writes = usize::MAX - counter.writes;
-        // Failing at each write in turn, within the prefix, a byte or the closing parenthesis, fails the whole.
-        for writes in 0..writes {
-            assert!(
-                core::fmt::write(
-                    &mut FailingWriter { writes },
-                    format_args!("{identifier:?}")
-                )
-                .is_err()
-            );
-        }
     }
 
     #[test]

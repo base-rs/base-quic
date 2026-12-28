@@ -12,7 +12,12 @@ categories = ["network-programming"]
 include = ["src/**", "design/**", "/Cargo.toml", "/readme.md", "/license.md"]
 
 [dependencies]
-base-quic-wire = { version = "0.0.0", path = "crates/wire" }
+base-quic-wire = { version = "0.0.0", path = "crates/wire", default-features = false }
+
+[features]
+default = ["getrandom"]
+# The operating system's random source, as `wire::SystemRandom`.
+getrandom = ["base-quic-wire/getrandom"]
 
 [workspace]
 members = ["crates/wire", "bake"]
