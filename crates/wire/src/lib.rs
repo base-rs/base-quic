@@ -60,6 +60,16 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+// The `aes` crate's hardware backend fails to build for soft-float x86 targets, such as `x86_64-unknown-none` and the UEFI targets, where LLVM cannot generate its code; its software backend builds anywhere. For simplicity the guard covers every x86 target without SSE2, i586 among them, which would build but has no AES instructions to use.
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(target_feature = "sse2"),
+    not(aes_backend = "soft")
+))]
+compile_error!(
+    "build with RUSTFLAGS='--cfg aes_backend=\"soft\"' on x86 targets without SSE2, such as x86_64-unknown-none, which selects the aes crate's software backend"
+);
+
 #[cfg(test)]
 extern crate std;
 

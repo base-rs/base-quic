@@ -323,6 +323,8 @@ impl ConnectionIdCodec {
     ///
     /// Only those bytes are read, but `connection_id` may continue past them, to the end of the packet, which lets whole blocks be loaded at once; [`ConnectionIdCodecs::route`] does this.
     ///
+    /// The result is untrusted, as for [`ConnectionIdCodecs::server_id`]: any identifier of the codepoint decodes, so the caller checks that it names a server in use (QUIC-LB §4.1).
+    ///
     /// With encryption, this takes three AES operations rather than four when the server identifier is no longer than the nonce, and one when the two total 16 bytes.
     #[inline]
     pub fn server_id(&self, connection_id: &[u8]) -> Option<ServerId> {

@@ -13,7 +13,7 @@ use aes::{
 };
 use core::fmt;
 
-/// The rounds of the permutation that turns a count into a nonce. Four make a Feistel network a strong pseudorandom permutation only asymptotically, and halves here may be as small as 15 bits, so it takes eight, in the spirit of small-domain format-preserving encryption such as FF1, since its output may be seen in clear text.
+/// The rounds of the permutation that turns a count into a nonce. Four make a Feistel network a strong pseudorandom permutation only asymptotically, and halves here may be as small as 15 bits, so it takes eight, as small-domain format-preserving encryption does (FF3-1 takes eight, FF1 ten), since its output may be seen in clear text.
 const PERMUTATION_ROUND_COUNT: u8 = 8;
 
 /// Issues a server's routable identifiers under one configuration, never repeating a nonce.

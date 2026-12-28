@@ -70,15 +70,14 @@ jobs:
   no-std:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      # aes enables the `aes` target feature on this soft-float target, which rustc will reject (rust-lang/rust#117938); its software backend needs none.
-      RUSTFLAGS: --cfg aes_backend="soft"
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           target: x86_64-unknown-none
           components: clippy
+          # The `aes` crate's hardware backend does not build for this soft-float target (LLVM cannot generate its code; rust-lang/rust#117938), so its software backend is selected, as the crate's readme asks of such targets.
+          rustflags: -D warnings --cfg aes_backend="soft"
       - run: cargo build --locked -p base-quic-wire -p base-quic --no-default-features --target x86_64-unknown-none
       - run: cargo clippy --locked -p base-quic-wire -p base-quic --no-default-features --target x86_64-unknown-none -- -D warnings
 

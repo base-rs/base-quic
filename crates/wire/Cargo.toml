@@ -21,6 +21,10 @@ getrandom = ["dep:getrandom"]
 aes = { version = "0.9.4", features = ["zeroize"] }
 getrandom = { version = "0.4.4", optional = true }
 
+[lints.rust]
+# The `aes` crate's backend selection, which soft-float targets need.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aes_backend, values("soft"))'] }
+
 [[bench]]
 name = "routing"
 harness = false

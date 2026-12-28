@@ -8,6 +8,6 @@ QUIC's formats that need no keys or connection state, shared by Base's QUIC endp
 cargo add base-quic-wire
 ```
 
-On targets without hardware floating point, such as `x86_64-unknown-none`, build with `RUSTFLAGS='--cfg aes_backend="soft"'`, which selects the `aes` crate's software backend.
+On x86 targets without SSE2, such as `x86_64-unknown-none` and the UEFI targets, build with `RUSTFLAGS='--cfg aes_backend="soft"'`, which selects the `aes` crate's software backend: its hardware backend does not build for soft-float targets, and the crate refuses every target without SSE2 rather than tell them apart.
 
 The interface is experimental.
