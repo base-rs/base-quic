@@ -320,7 +320,7 @@ impl NonceSequence {
         if self.next >> self.bits != 0 {
             // A new tick, with a new key, so that a tick the clock repeats is still kept apart by chance.
             let now = seconds_since_epoch(time).unwrap_or(0);
-            // The old tick's start is a reading the generator has had, which a late reading must not lose.
+            // The old tick's start is a reading at least as late as the generator has had, unless the clock stepped back, which a late reading must not lose.
             self.chosen_at =
                 time.max(ConnectionIdGenerator::EPOCH + Duration::from_secs(ticks.tick));
             ticks.tick = now.max(ticks.tick + 1);

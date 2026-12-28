@@ -732,11 +732,19 @@ fn a_late_reading_waits_and_a_step_back_issues() {
         generator.issue(&[], at(40, 950), &mut random),
         Err(IssueError::NotBefore(renewed))
     );
+    assert_eq!(generator.clock_behind(), ClockBehind::default());
+    // One more than a second older than the renewal reading is a step back, though less than a second before the old tick's start.
     assert_eq!(
-        tick(generator.issue(&[], renewed, &mut random).unwrap()),
+        tick(generator.issue(&[], at(40, 850), &mut random).unwrap()),
         42
     );
-    assert_eq!(generator.clock_behind(), ClockBehind::default());
+    assert_eq!(
+        generator.clock_behind(),
+        ClockBehind {
+            count: 1,
+            largest: Duration::from_millis(1150)
+        }
+    );
     // A late reading that itself renews the tick still waits: the old tick's start, 41 s, is a reading the generator has had.
     let (mut generator, _) = started(&codec, server_id, at(40, 0), &mut random);
     generator.nonces = NonceSequence::timed(random_key(&mut random), 0, 41, TICK_BITS, at(40, 0));
