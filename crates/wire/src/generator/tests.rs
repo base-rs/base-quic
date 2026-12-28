@@ -321,7 +321,8 @@ fn instances_on_one_tick_collide_only_at_the_random_rate() {
     for _ in 0..TRIALS {
         let issue = |random: &mut Sequence| {
             let (mut generator, start) = started(&codec, server_id, at(500, 0), random);
-            generator.nonces = NonceSequence::timed(random_key(random), BITS, 501, TICK_BITS);
+            // The count is cut, and the key is the one the generator drew.
+            generator.nonces.bits = BITS;
             (0..ISSUED)
                 .map(|_| {
                     let identifier = generator.issue(&[], start, random).unwrap();
@@ -576,18 +577,26 @@ fn instances_collide_at_the_random_permutation_rate() {
     const BITS: u32 = 12;
     const ISSUED: u64 = 64;
     const TRIALS: u32 = 400;
+    let codec = codec(3, 4, 0, ServerIdProtection::ClearText);
+    let server_id = ServerId::new(&[7, 8, 9]).unwrap();
     let mut random = Sequence(0xdead_beef_cafe_f00d);
     let mut collisions = 0u32;
     for _ in 0..TRIALS {
-        let mut keys = [[0u8; 16]; 2];
-        for key in &mut keys {
-            crate::RandomSource::fill(&mut random, key);
-        }
-        let [first, second] = keys.map(|key| NonceSequence::new(key, BITS));
-        let first: BTreeSet<u64> = (0..ISSUED).map(|count| first.permute(count)).collect();
-        collisions += (0..ISSUED)
-            .filter(|&count| first.contains(&second.permute(count)))
-            .count() as u32;
+        let issue = |random: &mut Sequence| {
+            let mut generator =
+                ConnectionIdGenerator::new(codec.clone(), server_id, EPOCH, random).unwrap();
+            // The count is cut, and the key is the one the generator drew.
+            generator.nonces.bits = BITS;
+            (0..ISSUED)
+                .map(|_| {
+                    let identifier = generator.issue(&[], EPOCH, random).unwrap();
+                    codec.decode(&identifier).unwrap().nonce().to_vec()
+                })
+                .collect::<BTreeSet<Vec<u8>>>()
+        };
+        let first = issue(&mut random);
+        let second = issue(&mut random);
+        collisions += first.intersection(&second).count() as u32;
     }
     // The expectation is 64 × 64 / 4096 = 1 a trial; over 400 trials the mean's standard deviation is 0.05.
     let mean = f64::from(collisions) / f64::from(TRIALS);
