@@ -1,0 +1,92 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          components: clippy, llvm-tools-preview, rustfmt
+          cache-shared-key: coverage-cargo-bake-v1
+      - name: Install Bake launcher
+        run: cargo install cargo-bake --locked
+      - name: Install coverage tool
+        run: cargo install cargo-llvm-cov --locked
+      - run: cargo fmt --all -- --check
+      - name: Require that every lockfile is current
+        run: |
+          # Resolving each workspace again under `--locked` fails if its lockfile would change.
+          lockfiles=$(git ls-files ':(glob)**/Cargo.lock')
+          test -n "$lockfiles"
+          for lockfile in $lockfiles; do
+            if ! cargo update --workspace --locked --manifest-path "$(dirname "$lockfile")/Cargo.toml"; then
+              echo "$lockfile is out of date; regenerate it." >&2
+              exit 1
+            fi
+          done
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Check API documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --all-features --no-deps --locked
+      - name: Require that the published crates depend on no TLS implementation
+        run: |
+          # Normal and build dependencies only, with every feature and for every target, so that no optional or platform-specific dependency escapes. TLS is reached through base-endpoint's provider-neutral traits, so that the implementation can be replaced without breaking applications.
+          packages=$(cargo tree --locked --workspace --exclude base-quic-bake --all-features --target all -e normal,build --prefix none --format '{p}')
+          if grep -E '^(rustls|ring|aws-lc-rs|aws-lc-sys|openssl|native-tls) v' <<<"$packages" | sed 's/ (\*)$//' | sort -u | grep .; then
+            echo "A published crate depends on the TLS implementations above." >&2
+            exit 1
+          fi
+      - name: Run workspace tests and require complete source-region coverage
+        run: cargo bake --locked test:coverage --all-targets true --all-features true
+
+  msrv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - run: cargo test --locked --workspace --all-features --exclude base-quic-bake
+
+  license:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Copyright lines come from the full history of the commits under review, not of GitHub's merge commit.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-shared-key: license-cargo-bake-v1
+      - name: Install Bake launcher
+        run: cargo install cargo-bake --locked
+      - name: Check license files and Rust source headers
+        run: cargo bake --locked license:check
+
+  test-result:
+    if: always()
+    needs: [test, msrv, license]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require successful tests and coverage
+        env:
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$JOB_RESULTS" | jq -e 'all(.[]; .result == "success")'
