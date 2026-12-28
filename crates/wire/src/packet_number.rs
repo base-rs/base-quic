@@ -14,6 +14,7 @@ impl PacketNumber {
     pub const MAX: PacketNumber = PacketNumber((1 << 62) - 1);
 
     /// The packet number `value`, or `None` if it exceeds [`MAX`](Self::MAX).
+    #[inline]
     pub const fn new(value: u64) -> Option<Self> {
         if value > Self::MAX.0 {
             None
@@ -23,6 +24,7 @@ impl PacketNumber {
     }
 
     /// The packet number's value.
+    #[inline]
     pub const fn value(self) -> u64 {
         self.0
     }

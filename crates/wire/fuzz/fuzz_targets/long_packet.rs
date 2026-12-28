@@ -77,6 +77,10 @@ fn model(packet: &[u8]) -> Result<Model, LongPacketError> {
     }
     let (length, field) = integer(&packet[at..]).ok_or(LongPacketError::Truncated)?;
     at += field;
+    // Header protection samples 16 bytes, 4 after the packet number starts (RFC 9001 §5.4.2).
+    if length < 4 + 16 {
+        return Err(LongPacketError::TooShort);
+    }
     if length > (packet.len() - at) as u64 {
         return Err(LongPacketError::Truncated);
     }
@@ -111,6 +115,8 @@ fn rewrite(packet: &LongPacket<'_>) {
         assert!(length > 16383 || size > output.len());
         return;
     }
+    // A sample within the packet, as parsing guaranteed.
+    assert!(packet.packet_number_offset() + 4 + 16 <= packet.packet().len());
     let Ok(Header::Long(header)) = Header::parse(&output[..size], |_| None) else {
         panic!("a written header reads as long");
     };

@@ -156,18 +156,27 @@ fn bounds_and_refusals() {
         "a Length beyond any datagram"
     );
     // A token, and a Handshake packet, which has none.
-    let mut with_token = hex("c000000001000003aabbcc01");
-    with_token.push(0x77);
+    let mut with_token = hex("c000000001000003aabbcc14");
+    with_token.extend_from_slice(&[0x77; 20]);
     let packet = parse(&with_token).unwrap();
     assert_eq!(packet.token(), [0xaa, 0xbb, 0xcc]);
     assert_eq!(packet.packet_number_offset(), 12);
-    let handshake = hex("e000000001000000");
+    let mut handshake = hex("e000000001000014");
+    handshake.extend_from_slice(&[0; 20]);
     let handshake = parse(&handshake).unwrap();
     assert_eq!(handshake.packet_type(), LongPacketType::Handshake);
     assert_eq!(handshake.token(), b"");
-    assert_eq!(handshake.packet().len(), 8);
+    assert_eq!(handshake.packet().len(), 28);
+    // A Length too short for header protection's sample, 4 bytes after the packet number starts and 16 long, even with the bytes present.
+    for length in [0u8, 1, 19] {
+        let mut short = hex("e0000000010000");
+        short.push(length);
+        short.extend_from_slice(&[0; 32]);
+        assert_eq!(parse(&short), Err(LongPacketError::TooShort), "{length}");
+    }
     // 0-RTT, with the fixed bit cleared as `grease_quic_bit` allows.
-    let zero_rtt = hex("9000000001000001ff");
+    let mut zero_rtt = hex("9000000001000014");
+    zero_rtt.extend_from_slice(&[0xff; 20]);
     let zero_rtt = parse(&zero_rtt).unwrap();
     assert_eq!(zero_rtt.packet_type(), LongPacketType::ZeroRtt);
     assert!(!zero_rtt.has_fixed_bit());
@@ -196,6 +205,10 @@ fn bounds_and_refusals() {
         (
             LongPacketError::Truncated,
             "packet ends before its stated fields",
+        ),
+        (
+            LongPacketError::TooShort,
+            "packet too short for header protection's sample",
         ),
         (
             LongPacketError::EmptyRetryToken,
@@ -267,7 +280,7 @@ fn written_headers_read_back() {
         output[..layout.packet_number_offset()],
         hex("a0000000010000 4000")
     );
-    assert_eq!(parse(&output[..9]).unwrap().packet().len(), 9);
+    assert_eq!(parse(&output[..9]), Err(LongPacketError::TooShort));
 }
 
 #[test]
@@ -314,13 +327,22 @@ fn writing_refuses_invalid_fields() {
             token: b"x",
             ..base
         },
-        LongHeaderFields {
-            token: &huge_token,
-            ..base
-        },
     ] {
         assert_eq!(fields.encode(&mut output), None, "{fields:?}");
     }
+    // A token longer than its two-byte field, refused even with room for it.
+    let mut room = vec![0u8; 70_000];
+    let fields = LongHeaderFields {
+        token: &huge_token,
+        ..base
+    };
+    assert_eq!(fields.encode(&mut room), None);
+    let largest = vec![0u8; usize::from(u16::MAX)];
+    let fields = LongHeaderFields {
+        token: &largest,
+        ..base
+    };
+    assert!(fields.encode(&mut room).is_some());
     // Too short for the header, and a Length beyond two bytes or past the header.
     assert_eq!(base.encode(&mut output[..25]), None);
     assert!(
@@ -330,10 +352,13 @@ fn writing_refuses_invalid_fields() {
     let layout = base.encode(&mut output).unwrap();
     assert_eq!(layout.set_length(&mut output, 16384), None);
     assert_eq!(
-        layout.set_length(&mut output[..layout.packet_number_offset() - 1], 1),
+        layout.set_length(&mut output[..layout.packet_number_offset() - 1], 20),
         None
     );
     assert_eq!(layout.set_length(&mut output, 16383), Some(()));
+    // A packet too short for header protection's sample needs padding first.
+    assert_eq!(layout.set_length(&mut output, 19), None);
+    assert_eq!(layout.set_length(&mut output, 20), Some(()));
 }
 
 #[test]

@@ -15,6 +15,9 @@ const LENGTH_FIELD_SIZE: usize = 2;
 /// The largest Length a two-byte field holds.
 const LENGTH_LIMIT: u16 = (1 << 14) - 1;
 
+/// The least Length of a protected packet, in bytes: header protection samples 16 bytes starting 4 after the packet number's start, and a receiver discards a packet too short for its sample ([RFC 9001 §5.4.2](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.4.2)).
+const LENGTH_MINIMUM: u64 = 20;
+
 /// The largest token a sender writes, in bytes: more than any datagram holds.
 const TOKEN_SIZE_LIMIT: usize = u16::MAX as usize;
 
@@ -50,7 +53,8 @@ impl<'a> LongPacket<'a> {
     ///
     /// - [`LongPacketError::UnsupportedVersion`] if the version is not 1 or 2.
     /// - [`LongPacketError::ConnectionIdTooLong`] if an identifier exceeds [`ConnectionId::SIZE_LIMIT`].
-    /// - [`LongPacketError::Truncated`] if the token or the length the Length field states runs past the bytes parsed, or a Retry packet is shorter than its integrity tag.
+    /// - [`LongPacketError::Truncated`] if a variable-length field is cut off, the token or the length the Length field states runs past the bytes parsed, or a Retry packet is shorter than its integrity tag.
+    /// - [`LongPacketError::TooShort`] if the Length field states fewer than 20 bytes, too few for header protection's sample, so that a sample taken at [`packet_number_offset`](Self::packet_number_offset) + 4 always lies within [`packet`](Self::packet).
     /// - [`LongPacketError::EmptyRetryToken`] for a Retry packet without a token, which a client must discard ([RFC 9000 §17.2.5.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2.5.2)).
     pub fn parse(header: LongHeader<'a>) -> Result<Self, LongPacketError> {
         let packet_type = header
@@ -93,6 +97,9 @@ impl<'a> LongPacket<'a> {
         };
         let (length, field_size) =
             VarInt::decode(&packet[at..]).ok_or(LongPacketError::Truncated)?;
+        if length.value() < LENGTH_MINIMUM {
+            return Err(LongPacketError::TooShort);
+        }
         let protected_at = at + field_size;
         let size = protected_at + remaining_within(length, packet.len() - protected_at)?;
         Ok(Self {
@@ -106,36 +113,43 @@ impl<'a> LongPacket<'a> {
     }
 
     /// The version-independent header.
+    #[inline]
     pub fn header(&self) -> &LongHeader<'a> {
         &self.header
     }
 
     /// The packet's type.
+    #[inline]
     pub fn packet_type(&self) -> LongPacketType {
         self.packet_type
     }
 
     /// The version, 1 or 2.
+    #[inline]
     pub fn version(&self) -> Version {
         self.header.version()
     }
 
     /// Whether the first octet's fixed bit is set, as it must be unless the receiver advertised `grease_quic_bit` ([RFC 9000 §17.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2), [RFC 9287 §3](https://www.rfc-editor.org/rfc/rfc9287.html#section-3)).
+    #[inline]
     pub fn has_fixed_bit(&self) -> bool {
         self.header.first_octet() & FIXED_BIT != 0
     }
 
     /// The token: an Initial packet's address-validation token, empty if it has none, a Retry packet's Retry token, and empty for other types.
+    #[inline]
     pub fn token(&self) -> &'a [u8] {
         &self.header.packet()[self.token_at..self.token_at + self.token_size]
     }
 
-    /// Where the packet number starts, in bytes from the first octet, which header protection samples from ([RFC 9001 §5.4.2](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.4.2)); for Retry, where the integrity tag starts.
+    /// Where the packet number starts, in bytes from the first octet, from which header protection counts its sample's offset: the sample starts 4 bytes later ([RFC 9001 §5.4.2](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.4.2)). For Retry, where the integrity tag starts.
+    #[inline]
     pub fn packet_number_offset(&self) -> usize {
         self.protected_at
     }
 
     /// A Retry packet's integrity tag, or `None` for other types.
+    #[inline]
     pub fn integrity_tag(&self) -> Option<&'a [u8; RETRY_INTEGRITY_TAG_SIZE]> {
         if self.packet_type != LongPacketType::Retry {
             return None;
@@ -144,11 +158,13 @@ impl<'a> LongPacket<'a> {
     }
 
     /// The packet's bytes, from the first octet to the end of its payload, or of its integrity tag for Retry.
+    #[inline]
     pub fn packet(&self) -> &'a [u8] {
         &self.header.packet()[..self.size]
     }
 
     /// The bytes after the packet, which may hold further coalesced packets ([RFC 9000 §12.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-12.2)); always empty after a Retry packet, which extends to the end of its datagram.
+    #[inline]
     pub fn rest(&self) -> &'a [u8] {
         &self.header.packet()[self.size..]
     }
@@ -293,21 +309,23 @@ pub struct LongHeaderLayout {
 
 impl LongHeaderLayout {
     /// Where the packet number starts, in bytes from the first octet: the header's size.
+    #[inline]
     pub fn packet_number_offset(&self) -> usize {
         self.packet_number_at
     }
 
     /// The packet number's size, in bytes, which the first octet states.
+    #[inline]
     pub fn packet_number_size(&self) -> usize {
         self.packet_number_size
     }
 
-    /// Writes into `header`, the bytes [`LongHeaderFields::encode`] wrote to, the Length field for `size` bytes of packet number, payload and AEAD tag, returning `None`, writing nothing, if `size` exceeds 16383 bytes, the two-byte field's limit, or `header` is shorter than the layout.
+    /// Writes into `header`, the bytes [`LongHeaderFields::encode`] wrote to, the Length field for `size` bytes of packet number, payload and AEAD tag, returning `None`, writing nothing, if `size` exceeds 16383 bytes, the two-byte field's limit, is less than 20 bytes, too few for header protection's sample, so that the payload needs padding, or `header` is shorter than the layout.
     pub fn set_length(&self, header: &mut [u8], size: usize) -> Option<()> {
         let field = header.get_mut(self.length_at..self.packet_number_at)?;
-        let size = u16::try_from(size)
-            .ok()
-            .filter(|&size| size <= LENGTH_LIMIT)?;
+        let size = u16::try_from(size).ok().filter(|&size| {
+            (LENGTH_MINIMUM..=u64::from(LENGTH_LIMIT)).contains(&u64::from(size))
+        })?;
         field.copy_from_slice(&length_field(size));
         Some(())
     }
@@ -320,8 +338,10 @@ pub enum LongPacketError {
     UnsupportedVersion,
     /// A connection identifier is longer than versions 1 and 2 allow.
     ConnectionIdTooLong,
-    /// The token, the stated length or the integrity tag runs past the bytes parsed.
+    /// A variable-length field is cut off, or the token, the stated length or the integrity tag runs past the bytes parsed.
     Truncated,
+    /// The Length field states fewer bytes than header protection's sample needs.
+    TooShort,
     /// A Retry packet has no token.
     EmptyRetryToken,
 }
@@ -332,6 +352,7 @@ impl fmt::Display for LongPacketError {
             LongPacketError::UnsupportedVersion => "not a version 1 or 2 packet",
             LongPacketError::ConnectionIdTooLong => "connection identifier longer than 20 bytes",
             LongPacketError::Truncated => "packet ends before its stated fields",
+            LongPacketError::TooShort => "packet too short for header protection's sample",
             LongPacketError::EmptyRetryToken => "Retry packet without a token",
         })
     }

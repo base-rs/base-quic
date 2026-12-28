@@ -135,7 +135,12 @@ fn refuses_malformed_or_impossible_numbers() {
     assert_eq!(PacketNumber::decode(0, 0, None), Err(PacketNumberError));
     assert_eq!(PacketNumber::decode(0, 5, None), Err(PacketNumberError));
     assert_eq!(PacketNumber::decode(0x100, 1, None), Err(PacketNumberError));
-    // Near the end of the space, candidates are kept below 2^62 rather than moved up a window.
+    // Near the end of the space, a candidate half a window or more below the expected number stays below 2^62 rather than moving up a window.
+    assert_eq!(
+        PacketNumber::decode(0x00, 1, Some(number((1 << 62) - 2))),
+        Ok(number((1 << 62) - 256))
+    );
+    // A candidate more than half a window above moves down, there as anywhere.
     let last = Some(PacketNumber::MAX);
     assert_eq!(
         PacketNumber::decode(0xfe, 1, last),
@@ -146,5 +151,20 @@ fn refuses_malformed_or_impossible_numbers() {
     assert_eq!(
         format!("{PacketNumberError}"),
         "truncated packet number is malformed or beyond the largest"
+    );
+}
+
+/// A candidate exactly half a window below the expected number moves up a window, as RFC 9000 Appendix A.3's `<=` makes it: the two candidates are equally near, and the later one wins.
+#[test]
+fn ties_go_to_the_later_candidate() {
+    // Expected 0x1ff: 0x17f is 0x80 below, and 0x27f 0x80 above.
+    assert_eq!(
+        PacketNumber::decode(0x7f, 1, Some(number(0x1fe))),
+        Ok(number(0x27f))
+    );
+    // One less below is nearer, and stays.
+    assert_eq!(
+        PacketNumber::decode(0x80, 1, Some(number(0x1fe))),
+        Ok(number(0x180))
     );
 }
