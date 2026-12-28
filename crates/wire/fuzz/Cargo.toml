@@ -8,9 +8,18 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+# For `TlsSession`, which the fuzz targets' sessions implement: the revision base-quic's workspace names, so that both are one crate.
+base-endpoint = { git = "https://github.com/base-rs/base-endpoint", rev = "7f93a773b84a3b75e72fbb6acba3a085e3e1fdda" }
 base-quic = { path = "../../.." }
 base-quic-wire = { path = ".." }
 libfuzzer-sys = "0.4.13"
+
+[[bin]]
+name = "crypto_stream"
+path = "fuzz_targets/crypto_stream.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "frame"
@@ -29,6 +38,13 @@ bench = false
 [[bin]]
 name = "header"
 path = "fuzz_targets/header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_phase"
+path = "fuzz_targets/key_phase.rs"
 test = false
 doc = false
 bench = false

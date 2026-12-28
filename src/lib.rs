@@ -9,10 +9,12 @@
 //! - [`transport_parameters`]: the parameters each endpoint sends in its handshake, with their defaults and checks.
 //! - [`TransportErrorCode`]: the codes a connection closes with.
 //! - [`protection`]: packet and header protection, in place, with the keys of a [`tls`] provider.
+//! - [`crypto`]: a connection's handshake and keys: its CRYPTO streams, the keys of each encryption level until they are discarded, and 1-RTT key updates.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod crypto;
 mod error;
 pub mod frame;
 pub mod protection;
