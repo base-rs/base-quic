@@ -3,7 +3,7 @@
 
 //! Issuing connection identifiers: routable ones for servers ([QUIC-LB §5.4](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-5.4), [§8.6](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-8.6)), and random or unroutable ones.
 
-use crate::{ConnectionId, ConnectionIdCodec, RandomSource, ServerId};
+use crate::{ConnectionId, ConnectionIdCodec, RandomSource, ServerId, ServerIdProtection};
 use aes::{
     Aes128,
     cipher::{
@@ -11,18 +11,36 @@ use aes::{
         KeyInit, consts::U16,
     },
 };
-use core::fmt;
+use core::{fmt, time::Duration};
 
 /// The rounds of the permutation that turns a count into a nonce. Four make a Feistel network a strong pseudorandom permutation only asymptotically, and halves here may be as small as 15 bits, so it takes eight, as small-domain format-preserving encryption does (FF3-1 takes eight, FF1 ten), since its output may be seen in clear text.
 const PERMUTATION_ROUND_COUNT: u8 = 8;
 
+/// The size of nonce from which encrypted configurations prefix their nonces with time, so that nonces stay unique across restarts.
+const TIMED_NONCE_SIZE: usize = 8;
+
+/// The bits of a time-prefixed nonce that hold the tick, in seconds: 136 years.
+const TICK_BITS: u32 = 32;
+
 /// Issues a server's routable identifiers under one configuration, never repeating a nonce.
 ///
-/// The nonces are the successive values of a counter put through a permutation keyed at random for this generator, so that each is used once, as QUIC-LB requires, and none is related to another in a way an observer could use, as it recommends against the four-pass scheme's distinguishing attacks ([§8.7](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-8.7)). This holds with and without encryption, so an endpoint need not check identifiers for collisions.
+/// Nonces are the successive values of a counter put through a permutation keyed at random, so that none is related to another in a way an observer could use, as QUIC-LB recommends against the four-pass scheme's distinguishing attacks ([§8.7](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-8.7)). Within one generator each is used once, as QUIC-LB requires ([§8.6](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-8.6)), so an endpoint need not check identifiers for collisions. An endpoint keeps one generator for each configuration it issues under, which its workers share behind a lock, since issuing takes `&mut self`.
 ///
-/// # Uniqueness between generators
+/// # Uniqueness across restarts
 ///
-/// The guarantee holds for one generator, which is why an endpoint keeps one for each configuration it issues under, which its workers share behind a lock, since issuing takes `&mut self`. QUIC-LB forbids reusing a nonce under a server identifier and key at all ([§8.6](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-8.6)), which also covers an endpoint restarted with the same server identifier while the key is unchanged. Two generators with the same server identifier and key share only the independence of their random permutation keys: if they issue `n₁` and `n₂` identifiers from a nonce space of `2^b` counts, they repeat about `n₁ n₂ / 2^b` nonces, with `b` at least `8 × min(nonce size, 8) − 1`, more where nonce bytes beyond eight are random: 31 bits for a 4-byte nonce, where a million identifiers before and after a restart repeat about 470, and 63 bits from 8 bytes, where they repeat about 10⁻⁷. A repeated identifier lets whoever held it first reset the connection now holding it with their copy of its stateless reset token. The random source passed to [`new`](Self::new) must therefore be unpredictable and differ for every instance; a seeded source, as in a simulation, repeats every nonce when its seed repeats.
+/// QUIC-LB forbids reusing a nonce under a server identifier and key at all, which covers an endpoint restarted with the same server identifier while the key is unchanged. A repeated identifier lets whoever held it first reset the connection now holding it with their copy of its stateless reset token.
+///
+/// With encryption and nonces of at least 8 bytes, each nonce carries a tick, whole seconds since [`EPOCH`](Self::EPOCH), so that successive instances never share one. A generator takes the tick after the second it is made in, and issues nothing until that second begins. It stays on a tick until the tick's counts are used, 2^31 at 8 bytes, which at 10⁵ identifiers a second lasts hours, then moves to the current second, or to the next tick if the clock has not passed it. So a generator made after its predecessor last issued, even within the same second, takes a later tick than any its predecessor issued under. The tick is XORed with a fixed, public mix of the permuted count: the count still determines it, but no bit of the plaintext beyond the server identifier and the reserved bit stays constant across identifiers, which would otherwise let an observer distinguish the four-pass scheme's ciphertexts without knowing any plaintext. Ticks run out 136 years after the epoch.
+///
+/// That guarantee holds only for instances that follow one another. At most one generator may be live for a server identifier and key, across every process and host, and each must be made after its predecessor has stopped issuing, from a wall clock that does not go back, including when the server identifier moves to another host. Generators that are live at the same time can share a tick, as workers started together, or an instance draining while its replacement starts, can: two that issue `n₁` and `n₂` identifiers in a shared tick repeat about `n₁ n₂ / 2^31` nonces at 8 bytes, which for an hour each at 10⁵ identifiers a second is about 60 million. Workers therefore share one generator, and instances that overlap, including a replacement started before its predecessor finishes draining, need different server identifiers.
+///
+/// A generator refuses a clock before the epoch, as on a host that started without a real-time clock. A clock that steps back below a generator's tick stops it issuing for up to the step, until the clock again reaches the tick's start: start endpoints after the clock is synchronised, or replace a stalled generator with one under another server identifier. If a clock steps back onto a tick an earlier instance used, the random permutation keys still keep the instances' nonces apart except by chance, at the rate above.
+///
+/// [`EPOCH`](Self::EPOCH), the tick's width, the mask and the layout of the nonce are a contract between versions of this crate issuing under one server identifier and key, since an upgrade is a restart: a change to any of them needs a new key.
+///
+/// Clear-text configurations, whose nonces must show no observable relationship and so cannot carry a tick ([§5.4](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-5.4)), and nonces of 4 to 7 bytes, too small for a tick and a useful count, have no tick. Their instances share only the independence of their random permutation keys: two instances issuing `n₁` and `n₂` identifiers repeat about `n₁ n₂ / 2^b` nonces, with `b` at least `8 × min(nonce size, 8) − 1`, more where nonce bytes beyond eight are random, which for a 4-byte nonce is about 470 for a million identifiers each. Each instance of an endpoint under such a configuration therefore needs its own server identifier, or a new configuration, before it issues.
+///
+/// In every case the random source passed to [`new`](Self::new) and [`issue`](Self::issue) must be unpredictable and differ for every instance; a seeded source, as in a simulation, repeats every nonce when its seed and the clock repeat.
 ///
 /// The most significant bit of every nonce is clear: identifiers with it set are left to a router that issues them on a server's behalf, as a Retry service does. The routing design reserves it only for codepoints with Retry offload; until configurations say which those are, it is reserved on every codepoint, halving the nonce space.
 pub struct ConnectionIdGenerator {
@@ -32,20 +50,34 @@ pub struct ConnectionIdGenerator {
 }
 
 impl ConnectionIdGenerator {
-    /// Prepares to issue identifiers carrying `server_id` under `codec`'s configuration, or returns `None` if `server_id`'s size is not the configuration's.
+    /// The wall-clock time, since the Unix epoch, from which nonces count their ticks: 2026-01-01 at 00:00 UTC.
+    pub const EPOCH: Duration = Duration::from_secs(1_767_225_600);
+
+    /// Prepares to issue identifiers carrying `server_id` under `codec`'s configuration, at the wall-clock `time` since the Unix epoch.
+    ///
+    /// # Errors
+    ///
+    /// [`GeneratorError::ServerIdSize`] if `server_id`'s size is not the configuration's, and [`GeneratorError::Clock`] if the configuration's nonces carry a tick and `time` is before [`EPOCH`](Self::EPOCH).
     pub fn new(
         codec: ConnectionIdCodec,
         server_id: ServerId,
+        time: Duration,
         random: &mut impl RandomSource,
-    ) -> Option<Self> {
-        if server_id.as_bytes().len() != codec.configuration().server_id_size {
-            return None;
+    ) -> Result<Self, GeneratorError> {
+        let configuration = codec.configuration();
+        if server_id.as_bytes().len() != configuration.server_id_size {
+            return Err(GeneratorError::ServerIdSize);
         }
-        let nonce_size = codec.configuration().nonce_size;
-        let mut key = [0u8; 16];
-        random.fill(&mut key);
-        let nonces = NonceSequence::new(key, 8 * nonce_size.min(8) as u32 - 1);
-        Some(Self {
+        let nonce_size = configuration.nonce_size;
+        let encrypted = matches!(configuration.protection, ServerIdProtection::Encrypted(_));
+        let nonces = if encrypted && nonce_size >= TIMED_NONCE_SIZE {
+            let seconds = seconds_since_epoch(time).ok_or(GeneratorError::Clock)?;
+            let bits = (8 * nonce_size as u32 - 1 - TICK_BITS).min(63);
+            NonceSequence::timed(random_key(random), bits, seconds + 1, TICK_BITS)
+        } else {
+            NonceSequence::new(random_key(random), 8 * nonce_size.min(8) as u32 - 1)
+        };
+        Ok(Self {
             codec,
             server_id,
             nonces,
@@ -62,19 +94,22 @@ impl ConnectionIdGenerator {
         self.server_id
     }
 
-    /// The number of identifiers still to issue before the nonces run out, after which the server must change configuration or issue [unroutable](ConnectionId::unroutable) identifiers.
-    pub fn remaining(&self) -> u64 {
-        self.nonces.remaining()
+    /// How much is left at the wall-clock `time` before the nonces run out, after which the server must change configuration or issue [unroutable](ConnectionId::unroutable) identifiers: the time before the ticks run out, or for nonces without a tick, the number of identifiers.
+    pub fn remaining(&self, time: Duration) -> Remaining {
+        self.nonces.remaining(time)
     }
 
-    /// Issues an identifier with `server_use` after the nonce, taking the first octet's random bits, and any nonce bytes beyond eight, from `random`.
+    /// Issues an identifier at the wall-clock `time` since the Unix epoch, which must be the clock's current reading and never a later time such as a [`NotBefore`](IssueError::NotBefore) value: a nonce issued ahead of the clock lets an instance started after this one, within that second, share its tick. The identifier has `server_use` after the nonce; the first octet's random bits, and any nonce bytes the count and tick leave, come from `random`.
     ///
     /// # Errors
     ///
-    /// [`IssueError::Exhausted`] once every nonce is used, and [`IssueError::ServerUseSize`] if `server_use` is not the configuration's size.
+    /// - [`IssueError::NotBefore`] until the generator's tick begins: just after it starts, after its tick's counts run out before the clock reaches the next, or, for up to the step, when the clock steps back.
+    /// - [`IssueError::Exhausted`] once every nonce is used.
+    /// - [`IssueError::ServerUseSize`] if `server_use` is not the configuration's size.
     pub fn issue(
         &mut self,
         server_use: &[u8],
+        time: Duration,
         random: &mut impl RandomSource,
     ) -> Result<ConnectionId, IssueError> {
         let configuration = self.codec.configuration();
@@ -83,9 +118,7 @@ impl ConnectionIdGenerator {
         }
         let mut nonce = [0u8; 18];
         let nonce = &mut nonce[..configuration.nonce_size];
-        self.nonces
-            .next(nonce, random)
-            .ok_or(IssueError::Exhausted)?;
+        self.nonces.next(nonce, time, random)?;
         let mut random_bits = [0u8; 1];
         random.fill(&mut random_bits);
         let identifier = self
@@ -102,14 +135,47 @@ impl fmt::Debug for ConnectionIdGenerator {
             .debug_struct("ConnectionIdGenerator")
             .field("codec", &self.codec)
             .field("server_id", &self.server_id)
-            .field("remaining", &self.remaining())
+            .field("tick", &self.nonces.ticks.map(|ticks| ticks.tick))
+            // Within the current tick, for nonces with one.
+            .field("count", &self.nonces.next)
             .finish()
     }
 }
 
+/// What is left of a generator's nonces.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Remaining {
+    /// The time before the ticks run out.
+    Time(Duration),
+    /// The number of identifiers, for nonces without a tick.
+    Count(u64),
+}
+
+/// Why no generator was made.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum GeneratorError {
+    /// The server identifier is not the configuration's size.
+    ServerIdSize,
+    /// The wall clock is before [`ConnectionIdGenerator::EPOCH`], so its ticks could repeat an earlier instance's.
+    Clock,
+}
+
+impl fmt::Display for GeneratorError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            GeneratorError::ServerIdSize => "server identifier is not the configuration's size",
+            GeneratorError::Clock => "wall clock is before the nonce epoch",
+        })
+    }
+}
+
+impl core::error::Error for GeneratorError {}
+
 /// Why no identifier was issued.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum IssueError {
+    /// The generator's tick begins at this wall-clock time, since the Unix epoch; issue again then.
+    NotBefore(Duration),
     /// Every nonce of the configuration has been used.
     Exhausted,
     /// The server's bytes are not the configuration's size.
@@ -118,20 +184,55 @@ pub enum IssueError {
 
 impl fmt::Display for IssueError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            IssueError::Exhausted => "every nonce of the configuration is used",
-            IssueError::ServerUseSize => "server's bytes are not the configuration's size",
-        })
+        match self {
+            IssueError::NotBefore(time) => write!(
+                formatter,
+                "the generator's tick begins {} seconds after the Unix epoch",
+                time.as_secs()
+            ),
+            IssueError::Exhausted => {
+                formatter.write_str("every nonce of the configuration is used")
+            }
+            IssueError::ServerUseSize => {
+                formatter.write_str("server's bytes are not the configuration's size")
+            }
+        }
     }
 }
 
 impl core::error::Error for IssueError {}
 
-/// Unique nonces: a counter of `bits` bits, put through a keyed permutation of the same bits.
+/// Whole seconds from [`ConnectionIdGenerator::EPOCH`] to `time`, or `None` before it.
+fn seconds_since_epoch(time: Duration) -> Option<u64> {
+    Some(time.checked_sub(ConnectionIdGenerator::EPOCH)?.as_secs())
+}
+
+fn random_key(random: &mut impl RandomSource) -> [u8; 16] {
+    let mut key = [0u8; 16];
+    random.fill(&mut key);
+    key
+}
+
+/// The finaliser of SplitMix64: a fixed, public and nonlinear mix of a permuted count, which masks the tick.
+fn mix(mut value: u64) -> u64 {
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+/// Unique nonces: a counter of `bits` bits, put through a keyed permutation of the same bits, in a tick when nonces carry one.
 struct NonceSequence {
     aes: Aes128,
     bits: u32,
     next: u64,
+    ticks: Option<Ticks>,
+}
+
+/// The tick of a time-prefixed sequence: whole seconds since the epoch, in `bits` bits of the nonce.
+#[derive(Clone, Copy)]
+struct Ticks {
+    tick: u64,
+    bits: u32,
 }
 
 impl NonceSequence {
@@ -141,27 +242,80 @@ impl NonceSequence {
             aes: Aes128::new(&key.into()),
             bits,
             next: 0,
+            ticks: None,
         }
     }
 
-    fn remaining(&self) -> u64 {
-        (1 << self.bits) - self.next
+    /// A sequence of `2^bits` nonces a tick, from `tick`, which takes `tick_bits` bits of the nonce; `bits` is at most the count's share of the nonce.
+    fn timed(key: [u8; 16], bits: u32, tick: u64, tick_bits: u32) -> Self {
+        Self {
+            ticks: Some(Ticks {
+                tick,
+                bits: tick_bits,
+            }),
+            ..Self::new(key, bits)
+        }
     }
 
-    /// Writes the next nonce, whose last eight bytes, or all if fewer, hold the permuted count, and whose bytes before them are random. Returns `None`, writing nothing, once every count is used.
-    fn next(&mut self, nonce: &mut [u8], random: &mut impl RandomSource) -> Option<()> {
-        if self.remaining() == 0 {
-            return None;
+    fn remaining(&self, time: Duration) -> Remaining {
+        match self.ticks {
+            Some(ticks) => {
+                let end = ConnectionIdGenerator::EPOCH + Duration::from_secs(1 << ticks.bits);
+                Remaining::Time(end.saturating_sub(time))
+            }
+            None => Remaining::Count((1 << self.bits) - self.next),
         }
+    }
+
+    /// Writes the next nonce at the wall-clock `time`, writing nothing on failure.
+    ///
+    /// Without a tick, the last eight bytes, or all if fewer, hold the permuted count, and the bytes before them are random. With one, the nonce begins with the clear most significant bit, the tick XORed with [`mix`] of the permuted count, then the permuted count, filling at most 12 bytes; any bytes after are random.
+    fn next(
+        &mut self,
+        nonce: &mut [u8],
+        time: Duration,
+        random: &mut impl RandomSource,
+    ) -> Result<(), IssueError> {
+        let Some(ticks) = &mut self.ticks else {
+            if self.next >> self.bits != 0 {
+                return Err(IssueError::Exhausted);
+            }
+            let value = self.permute(self.next);
+            self.next += 1;
+            let counted = nonce.len().min(8);
+            let (prefix, counter) = nonce.split_at_mut(nonce.len() - counted);
+            random.fill(prefix);
+            counter.copy_from_slice(&value.to_be_bytes()[8 - counted..]);
+            // The most significant bit is a router's; a count of fewer than eight bytes already leaves it clear.
+            nonce[0] &= 0x7f;
+            return Ok(());
+        };
+        if self.next >> self.bits != 0 {
+            // A new tick, with a new key, so that a tick the clock repeats is still kept apart by chance.
+            let now = seconds_since_epoch(time).unwrap_or(0);
+            ticks.tick = now.max(ticks.tick + 1);
+            self.aes = Aes128::new(&random_key(random).into());
+            self.next = 0;
+        }
+        if ticks.tick >> ticks.bits != 0 {
+            return Err(IssueError::Exhausted);
+        }
+        let start = ConnectionIdGenerator::EPOCH + Duration::from_secs(ticks.tick);
+        if time < start {
+            return Err(IssueError::NotBefore(start));
+        }
+        let ticks = *ticks;
         let value = self.permute(self.next);
         self.next += 1;
-        let counted = nonce.len().min(8);
-        let (prefix, counter) = nonce.split_at_mut(nonce.len() - counted);
-        random.fill(prefix);
-        counter.copy_from_slice(&value.to_be_bytes()[8 - counted..]);
-        // The most significant bit is a router's; a count of fewer than eight bytes already leaves it clear.
-        nonce[0] &= 0x7f;
-        Some(())
+        let head_bits = (8 * nonce.len() as u32).min(1 + ticks.bits + 63);
+        let count_bits = head_bits - 1 - ticks.bits;
+        debug_assert!(self.bits <= count_bits, "the count overlaps the tick");
+        let tick = (ticks.tick ^ mix(value)) & ((1 << ticks.bits) - 1);
+        let head = (u128::from(tick) << count_bits | u128::from(value)).to_be_bytes();
+        let (written, rest) = nonce.split_at_mut(head_bits as usize / 8);
+        written.copy_from_slice(&head[16 - written.len()..]);
+        random.fill(rest);
+        Ok(())
     }
 
     /// An unbalanced Feistel network over `bits` bits, each round XORing one part with an AES-derived function of the other, which makes it a bijection.

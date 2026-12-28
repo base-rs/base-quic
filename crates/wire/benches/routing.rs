@@ -9,7 +9,10 @@ use base_quic_wire::{
     Codepoint, ConnectionIdCodec, ConnectionIdCodecs, ConnectionIdGenerator, Header,
     RoutingConfiguration, ServerId, ServerIdProtection, SystemRandom,
 };
-use std::{hint::black_box, time::Instant};
+use std::{
+    hint::black_box,
+    time::{Duration, Instant},
+};
 
 fn codec(
     server_id_size: usize,
@@ -52,13 +55,14 @@ fn route(
     let mut generator = ConnectionIdGenerator::new(
         codec.clone(),
         ServerId::new(&[0x11; 15][..server_id_size]).unwrap(),
+        START,
         &mut SystemRandom,
     )
     .unwrap();
     let mut codecs = ConnectionIdCodecs::new();
     codecs.insert(codec);
     // A short-header packet of a typical size.
-    let identifier = generator.issue(&[], &mut SystemRandom).unwrap();
+    let identifier = generator.issue(&[], ISSUED, &mut SystemRandom).unwrap();
     let mut packet = vec![0x41u8; 1200];
     packet[1..1 + identifier.len()].copy_from_slice(&identifier);
     let start = Instant::now();
@@ -74,11 +78,33 @@ fn route(
     start.elapsed().as_nanos() as f64 / iterations as f64
 }
 
-fn issue(iterations: u64) -> f64 {
-    let codec = codec(3, 5, ServerIdProtection::Encrypted([0x5c; 16]));
-    let mut generator =
-        ConnectionIdGenerator::new(codec, ServerId::new(&[1, 2, 3]).unwrap(), &mut SystemRandom)
-            .unwrap();
+/// A generator's start, and a time at which it issues: after its first tick begins, when its nonces carry one.
+const START: Duration = ConnectionIdGenerator::EPOCH
+    .checked_add(Duration::from_secs(1000))
+    .unwrap();
+const ISSUED: Duration = START.checked_add(Duration::from_secs(1)).unwrap();
+
+/// Issuing under the default configuration, whose nonces carry a tick, or under 3 + 5 bytes or in clear text, whose nonces do not.
+const ISSUE_CASES: [(&str, usize, bool); 3] = [
+    ("issue", 8, true),
+    ("issue-without-tick", 5, true),
+    ("issue-clear-text", 8, false),
+];
+
+fn issue(nonce_size: usize, encrypted: bool, iterations: u64) -> f64 {
+    let protection = if encrypted {
+        ServerIdProtection::Encrypted([0x5c; 16])
+    } else {
+        ServerIdProtection::ClearText
+    };
+    let codec = codec(3, nonce_size, protection);
+    let mut generator = ConnectionIdGenerator::new(
+        codec,
+        ServerId::new(&[1, 2, 3]).unwrap(),
+        START,
+        &mut SystemRandom,
+    )
+    .unwrap();
     // A fixed source, so that the system call is not what is measured.
     struct Fixed;
     impl base_quic_wire::RandomSource for Fixed {
@@ -88,7 +114,7 @@ fn issue(iterations: u64) -> f64 {
     }
     let start = Instant::now();
     for _ in 0..iterations {
-        black_box(generator.issue(&[], &mut Fixed).unwrap());
+        black_box(generator.issue(&[], black_box(ISSUED), &mut Fixed).unwrap());
     }
     start.elapsed().as_nanos() as f64 / iterations as f64
 }
@@ -113,7 +139,9 @@ fn main() {
             );
         }
     }
-    if arguments.first().is_none_or(|case| case == "issue") {
-        println!("issue: {:.2} ns", issue(iterations));
+    for &(name, nonce_size, encrypted) in &ISSUE_CASES {
+        if arguments.first().is_none_or(|case| case == name) {
+            println!("{name}: {:.2} ns", issue(nonce_size, encrypted, iterations));
+        }
     }
 }

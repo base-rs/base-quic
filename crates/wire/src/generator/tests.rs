@@ -1,12 +1,19 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-use super::{ConnectionIdGenerator, IssueError, NonceSequence};
+use super::{
+    ConnectionIdGenerator, GeneratorError, IssueError, NonceSequence, Remaining, TICK_BITS, mix,
+    random_key,
+};
 use crate::{
     Codepoint, ConnectionId, ConnectionIdCodec, ConnectionIdCodecs, RoutingConfiguration, ServerId,
     ServerIdProtection, is_unroutable, random::tests::Sequence,
 };
-use std::{collections::BTreeSet, format, vec::Vec};
+use core::time::Duration;
+use std::{collections::BTreeSet, format, string::String, vec::Vec};
+
+const EPOCH: Duration = ConnectionIdGenerator::EPOCH;
+const KEY: ServerIdProtection = ServerIdProtection::Encrypted([0x42; 16]);
 
 fn codec(
     server_id_size: usize,
@@ -23,6 +30,41 @@ fn codec(
         protection,
     })
     .unwrap()
+}
+
+/// The wall-clock time `seconds` and `millis` after the epoch.
+fn at(seconds: u64, millis: u64) -> Duration {
+    EPOCH + Duration::from_secs(seconds) + Duration::from_millis(millis)
+}
+
+/// The tick a time-prefixed nonce of `tick_bits` bits carries, unmasked with the count after it.
+fn tick_of(nonce: &[u8], tick_bits: u32) -> u64 {
+    let head_bits = (8 * nonce.len() as u32).min(1 + tick_bits + 63);
+    let count_bits = head_bits - 1 - tick_bits;
+    let mut bytes = [0u8; 16];
+    let size = head_bits as usize / 8;
+    bytes[16 - size..].copy_from_slice(&nonce[..size]);
+    let head = u128::from_be_bytes(bytes);
+    let count = (head & ((1 << count_bits) - 1)) as u64;
+    ((head >> count_bits) as u64 ^ mix(count)) & ((1 << tick_bits) - 1)
+}
+
+/// A generator past its first tick's start, which it reports in the returned time.
+fn started(
+    codec: &ConnectionIdCodec,
+    server_id: ServerId,
+    time: Duration,
+    random: &mut Sequence,
+) -> (ConnectionIdGenerator, Duration) {
+    let mut generator = ConnectionIdGenerator::new(codec.clone(), server_id, time, random).unwrap();
+    match generator.issue(
+        &[0; 4][..codec.configuration().server_use_size],
+        time,
+        random,
+    ) {
+        Err(IssueError::NotBefore(start)) => (generator, start),
+        other => panic!("a time-prefixed generator waits for its tick, not {other:?}"),
+    }
 }
 
 #[test]
@@ -50,33 +92,47 @@ fn nonces_run_out_after_every_count() {
     let mut random = Sequence(3);
     let mut seen = BTreeSet::new();
     for issued in 0..16 {
-        assert_eq!(sequence.remaining(), 16 - issued);
+        assert_eq!(sequence.remaining(EPOCH), Remaining::Count(16 - issued));
         let mut nonce = [0u8; 4];
-        sequence.next(&mut nonce, &mut random).unwrap();
+        sequence.next(&mut nonce, EPOCH, &mut random).unwrap();
         assert!(seen.insert(nonce));
     }
     let mut nonce = [0xaau8; 4];
-    assert_eq!(sequence.next(&mut nonce, &mut random), None);
+    assert_eq!(
+        sequence.next(&mut nonce, EPOCH, &mut random),
+        Err(IssueError::Exhausted)
+    );
     assert_eq!(nonce, [0xaa; 4], "nothing is written");
-    assert_eq!(sequence.remaining(), 0);
+    assert_eq!(sequence.remaining(EPOCH), Remaining::Count(0));
 }
 
 #[test]
 fn issues_distinct_routable_identifiers() {
     let mut random = Sequence(0x1234_5678_9abc_def0);
-    for protection in [
-        ServerIdProtection::Encrypted([0x42; 16]),
-        ServerIdProtection::ClearText,
-    ] {
-        for (nonce_size, server_use_size) in [(4, 0), (8, 2), (12, 4)] {
+    for protection in [KEY, ServerIdProtection::ClearText] {
+        for (nonce_size, server_use_size) in [(4, 0), (7, 0), (8, 2), (12, 4), (16, 0)] {
             let codec = codec(3, nonce_size, server_use_size, protection);
             let server_id = ServerId::new(&[7, 8, 9]).unwrap();
-            let mut generator =
-                ConnectionIdGenerator::new(codec.clone(), server_id, &mut random).unwrap();
+            let timed = protection == KEY && nonce_size >= 8;
+            let time = at(1000, 500);
+            let (mut generator, time) = if timed {
+                started(&codec, server_id, time, &mut random)
+            } else {
+                let generator =
+                    ConnectionIdGenerator::new(codec.clone(), server_id, time, &mut random)
+                        .unwrap();
+                (generator, time)
+            };
             assert_eq!(generator.server_id(), server_id);
             assert_eq!(generator.codec().plaintext_size(), 3 + nonce_size);
-            let expected = 1u64 << (8 * nonce_size.min(8) - 1);
-            assert_eq!(generator.remaining(), expected);
+            let remaining = |issued: u64| {
+                if timed {
+                    Remaining::Time(EPOCH + Duration::from_secs(1 << 32) - time)
+                } else {
+                    Remaining::Count((1u64 << (8 * nonce_size.min(8) - 1)) - issued)
+                }
+            };
+            assert_eq!(generator.remaining(time), remaining(0));
             let mut codecs = ConnectionIdCodecs::new();
             codecs.insert(codec.clone());
             let mut identifiers = BTreeSet::new();
@@ -84,7 +140,7 @@ fn issues_distinct_routable_identifiers() {
             let server_use = [0x5a; 4];
             for _ in 0..512 {
                 let identifier = generator
-                    .issue(&server_use[..server_use_size], &mut random)
+                    .issue(&server_use[..server_use_size], time, &mut random)
                     .unwrap();
                 assert_eq!(identifier.len(), codec.connection_id_size());
                 assert_eq!(codecs.server_id(&identifier), Some(server_id));
@@ -93,39 +149,97 @@ fn issues_distinct_routable_identifiers() {
                     Some(identifier.len())
                 );
                 let plaintext = codec.decode(&identifier).unwrap();
-                assert_eq!(plaintext.nonce()[0] & 0x80, 0, "the high bit is a router's");
-                assert!(identifiers.insert(plaintext.nonce().to_vec()));
+                let nonce = plaintext.nonce();
+                assert_eq!(nonce[0] & 0x80, 0, "the high bit is a router's");
+                if timed {
+                    assert_eq!(
+                        tick_of(nonce, TICK_BITS),
+                        1001,
+                        "the second after the start"
+                    );
+                }
+                assert!(identifiers.insert(nonce.to_vec()));
                 first_octets.insert(identifier[0]);
             }
-            assert_eq!(generator.remaining(), expected - 512);
+            if !timed {
+                assert_eq!(generator.remaining(time), remaining(512));
+            }
             assert_eq!(
                 first_octets.len(),
                 32,
                 "the first octet's low bits are random"
             );
-            assert!(format!("{generator:?}").contains("remaining"));
+            let debug = format!("{generator:?}");
+            assert!(debug.contains("count: 512"), "{debug}");
+            assert_eq!(debug.contains("tick: Some(1001)"), timed, "{debug}");
         }
     }
 }
 
 #[test]
-fn issue_checks_sizes() {
-    let mut random = Sequence(77);
-    let codec = codec(2, 4, 1, ServerIdProtection::ClearText);
-    assert!(
-        ConnectionIdGenerator::new(codec.clone(), ServerId::new(&[1]).unwrap(), &mut random)
-            .is_none()
+fn bytes_beyond_the_tick_and_count_are_random() {
+    let mut random = Sequence(41);
+    let codec = codec(3, 16, 0, KEY);
+    let (mut generator, time) = started(
+        &codec,
+        ServerId::new(&[1, 2, 3]).unwrap(),
+        at(5, 0),
+        &mut random,
     );
-    let mut generator =
-        ConnectionIdGenerator::new(codec, ServerId::new(&[1, 2]).unwrap(), &mut random).unwrap();
+    let tails: BTreeSet<Vec<u8>> = (0..64)
+        .map(|_| {
+            let identifier = generator.issue(&[], time, &mut random).unwrap();
+            codec.decode(&identifier).unwrap().nonce()[12..].to_vec()
+        })
+        .collect();
+    assert_eq!(tails.len(), 64);
+}
+
+#[test]
+fn checks_sizes_and_the_clock() {
+    let mut random = Sequence(77);
+    let codec_without_tick = codec(2, 4, 1, ServerIdProtection::ClearText);
+    let server_id = ServerId::new(&[1, 2]).unwrap();
     assert_eq!(
-        generator.issue(&[], &mut random),
+        ConnectionIdGenerator::new(
+            codec_without_tick.clone(),
+            ServerId::new(&[1]).unwrap(),
+            EPOCH,
+            &mut random
+        )
+        .err(),
+        Some(GeneratorError::ServerIdSize)
+    );
+    // Without a tick the clock is not read, so a clock before the epoch is accepted.
+    let before = EPOCH - Duration::from_secs(1);
+    let mut generator =
+        ConnectionIdGenerator::new(codec_without_tick, server_id, before, &mut random).unwrap();
+    assert_eq!(
+        generator.issue(&[], before, &mut random),
         Err(IssueError::ServerUseSize)
     );
+    assert!(generator.issue(&[0], before, &mut random).is_ok());
     generator.nonces.next = 1 << generator.nonces.bits;
     assert_eq!(
-        generator.issue(&[0], &mut random),
+        generator.issue(&[0], before, &mut random),
         Err(IssueError::Exhausted)
+    );
+    // A clock before the epoch is wrong, as on a host started without a real-time clock, and would repeat ticks.
+    assert_eq!(
+        ConnectionIdGenerator::new(codec(2, 8, 0, KEY), server_id, before, &mut random).err(),
+        Some(GeneratorError::Clock)
+    );
+    assert_eq!(
+        format!("{}", GeneratorError::ServerIdSize),
+        "server identifier is not the configuration's size"
+    );
+    assert_eq!(
+        format!("{}", GeneratorError::Clock),
+        "wall clock is before the nonce epoch"
+    );
+    assert_eq!(
+        format!("{}", IssueError::NotBefore(at(2, 0))),
+        "the generator's tick begins 1767225602 seconds after the Unix epoch"
     );
     assert_eq!(
         format!("{}", IssueError::Exhausted),
@@ -134,6 +248,302 @@ fn issue_checks_sizes() {
     assert_eq!(
         format!("{}", IssueError::ServerUseSize),
         "server's bytes are not the configuration's size"
+    );
+}
+
+#[test]
+fn the_default_configuration_carries_a_tick() {
+    let configuration = RoutingConfiguration::encrypted(Codepoint::new(1).unwrap(), [7; 16]);
+    let codec = ConnectionIdCodec::new(configuration).unwrap();
+    assert_eq!(codec.connection_id_size(), 12);
+    let mut random = Sequence(8);
+    let (mut generator, time) = started(
+        &codec,
+        ServerId::new(&[0, 0, 1]).unwrap(),
+        at(9, 999),
+        &mut random,
+    );
+    assert_eq!(time, at(10, 0));
+    let identifier = generator.issue(&[], time, &mut random).unwrap();
+    assert_eq!(
+        tick_of(codec.decode(&identifier).unwrap().nonce(), TICK_BITS),
+        10
+    );
+}
+
+/// An instance restarted within the second it started in, or the one after, never shares a tick with an instance that issued before it: each waits for the second after its start.
+#[test]
+fn a_restart_in_the_same_second_takes_a_later_tick() {
+    let codec = codec(3, 8, 0, KEY);
+    let server_id = ServerId::new(&[7, 8, 9]).unwrap();
+    let mut random = Sequence(11);
+    let nonces = |generator: &mut ConnectionIdGenerator, time, random: &mut Sequence| {
+        (0..1000)
+            .map(|_| {
+                let identifier = generator.issue(&[], time, random).unwrap();
+                codec.decode(&identifier).unwrap().nonce().to_vec()
+            })
+            .collect::<BTreeSet<Vec<u8>>>()
+    };
+    // The first starts at 100.2 s and issues from 101 s; it fails at 101.3 s, and its replacement starts at 101.4 s.
+    let (mut first, start) = started(&codec, server_id, at(100, 200), &mut random);
+    assert_eq!(start, at(101, 0));
+    assert_eq!(
+        first.issue(&[], at(100, 999), &mut random),
+        Err(IssueError::NotBefore(start))
+    );
+    let before = nonces(&mut first, at(101, 300), &mut random);
+    let (mut second, restart) = started(&codec, server_id, at(101, 400), &mut random);
+    assert_eq!(restart, at(102, 0));
+    let after = nonces(&mut second, restart, &mut random);
+    assert!(before.iter().all(|nonce| tick_of(nonce, TICK_BITS) == 101));
+    assert!(after.iter().all(|nonce| tick_of(nonce, TICK_BITS) == 102));
+    assert!(before.is_disjoint(&after));
+    // An instance whose source repeats, such as a simulation reusing its seed, at the same time repeats every nonce: the source must be unpredictable and differ per instance.
+    let replay = |seed| {
+        let mut random = Sequence(seed);
+        let (mut generator, start) = started(&codec, server_id, at(100, 200), &mut random);
+        nonces(&mut generator, start, &mut random)
+    };
+    assert_eq!(replay(3), replay(3));
+}
+
+/// Two instances on the same tick, as generators live at the same time can be, or one whose clock stepped back onto a tick an earlier instance issued under, have only their random permutation keys between them: their nonces coincide as two independent random permutations of the count do, `n₁ n₂ / 2^bits` in expectation, rather than all at once. This checks that rate through generators whose count is cut to 12 bits.
+#[test]
+fn instances_on_one_tick_collide_only_at_the_random_rate() {
+    const BITS: u32 = 12;
+    const ISSUED: u64 = 64;
+    const TRIALS: u32 = 400;
+    let codec = codec(3, 8, 0, KEY);
+    let server_id = ServerId::new(&[7, 8, 9]).unwrap();
+    let mut random = Sequence(0xdead_beef_cafe_f00d);
+    let mut collisions = 0u32;
+    for _ in 0..TRIALS {
+        let issue = |random: &mut Sequence| {
+            let (mut generator, start) = started(&codec, server_id, at(500, 0), random);
+            // The count is cut, and the key is the one the generator drew.
+            generator.nonces.bits = BITS;
+            (0..ISSUED)
+                .map(|_| {
+                    let identifier = generator.issue(&[], start, random).unwrap();
+                    codec.decode(&identifier).unwrap().nonce().to_vec()
+                })
+                .collect::<BTreeSet<Vec<u8>>>()
+        };
+        let first = issue(&mut random);
+        let second = issue(&mut random);
+        collisions += first.intersection(&second).count() as u32;
+    }
+    // The expectation is 64 × 64 / 4096 = 1 a trial; over 400 trials the mean's standard deviation is 0.05.
+    let mean = f64::from(collisions) / f64::from(TRIALS);
+    assert!(
+        (0.75..1.25).contains(&mean),
+        "mean collisions a trial {mean}"
+    );
+}
+
+/// When a tick's counts run out, the generator moves to the current second, or waits for the next tick if the clock has not passed it, drawing a new key each time: otherwise the c-th nonces of successive ticks would differ only in the tick, a relationship an observer pairing them by issue order could use.
+#[test]
+fn renews_its_tick_when_the_count_runs_out() {
+    let codec = codec(3, 8, 0, KEY);
+    let server_id = ServerId::new(&[7, 8, 9]).unwrap();
+    let mut random = Sequence(21);
+    let (mut generator, start) = started(&codec, server_id, at(40, 0), &mut random);
+    generator.nonces = NonceSequence::timed(random_key(&mut random), 4, 41, TICK_BITS);
+    let mut seen = BTreeSet::new();
+    let mut counts = Vec::new();
+    let mut issue = |generator: &mut ConnectionIdGenerator, time, random: &mut Sequence| {
+        let identifier = generator.issue(&[], time, random)?;
+        let nonce = codec.decode(&identifier).unwrap().nonce().to_vec();
+        let tick = tick_of(&nonce, TICK_BITS);
+        counts.push(u32::from_be_bytes(nonce[4..].try_into().unwrap()) & 0x7fff_ffff);
+        assert!(seen.insert(nonce), "a nonce repeats");
+        Ok::<u64, IssueError>(tick)
+    };
+    for _ in 0..16 {
+        assert_eq!(issue(&mut generator, start, &mut random), Ok(41));
+    }
+    // Sixteen identifiers in one second use the tick, so the next waits for second 42.
+    assert_eq!(
+        issue(&mut generator, at(41, 900), &mut random),
+        Err(IssueError::NotBefore(at(42, 0)))
+    );
+    for _ in 0..16 {
+        assert_eq!(issue(&mut generator, at(42, 0), &mut random), Ok(42));
+    }
+    // A clock already past the next tick moves straight to its second.
+    for _ in 0..16 {
+        assert_eq!(issue(&mut generator, at(45, 200), &mut random), Ok(45));
+    }
+    // A clock stepped back below the tick, or even the epoch, waits for the tick after the last.
+    assert_eq!(
+        issue(&mut generator, EPOCH - Duration::from_secs(1), &mut random),
+        Err(IssueError::NotBefore(at(46, 0)))
+    );
+    assert_eq!(issue(&mut generator, at(46, 0), &mut random), Ok(46));
+    // Each full tick permutes its counts in another order, under its own key; two orders of 16 agree by chance once in 16!.
+    let orders: Vec<&[u32]> = counts.chunks(16).take(3).collect();
+    for order in &orders {
+        let mut sorted = order.to_vec();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..16).collect::<Vec<u32>>());
+    }
+    assert_ne!(orders[0], orders[1]);
+    assert_ne!(orders[1], orders[2]);
+}
+
+/// SplitMix64's finaliser, which masks the tick, is the published one: the first output of SplitMix64 seeded with zero.
+#[test]
+fn the_mask_is_splitmix64() {
+    assert_eq!(mix(0x9e37_79b9_7f4a_7c15), 0xe220_a839_7b1d_cdaf);
+}
+
+/// The layout of time-prefixed nonces is a contract between versions issuing under one server identifier and key, since an upgrade is a restart, so these fixed keys, ticks and counts pin it: a change to the epoch, the tick, the mask, the permutation or the layout fails here, and needs a new key.
+#[test]
+fn time_prefixed_nonces_keep_their_layout() {
+    let tick = 0x0123_4567;
+    let time = EPOCH + Duration::from_secs(tick);
+    assert_eq!(time, Duration::from_secs(1_767_225_600 + 0x0123_4567));
+    let mut issued = Vec::new();
+    for (size, bits) in [(8, 31), (12, 63), (16, 63)] {
+        let mut sequence = NonceSequence::timed([0x24; 16], bits, tick, TICK_BITS);
+        let mut random = Sequence(1);
+        for _ in 0..2 {
+            let mut nonce = [0u8; 16];
+            sequence
+                .next(&mut nonce[..size], time, &mut random)
+                .unwrap();
+            assert_eq!(tick_of(&nonce[..size], TICK_BITS), tick);
+            issued.push(hex(&nonce[..size]));
+        }
+    }
+    assert_eq!(
+        issued,
+        [
+            "3dc4850cb5fd2b7c",
+            "4c7761c9c8856de4",
+            "7ff42e367f25cbbe92f8ba0c",
+            "6793e5014c7c9adae46423e0",
+            // The bytes after the first twelve are random.
+            "7ff42e367f25cbbe92f8ba0c41412925",
+            "6793e5014c7c9adae46423e06501710d",
+        ]
+    );
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Ticks run out 2^32 seconds after the epoch, in 2162, and the generator then reports exhaustion rather than wrapping onto earlier ticks.
+#[test]
+fn ticks_run_out() {
+    let codec = codec(3, 8, 0, KEY);
+    let server_id = ServerId::new(&[7, 8, 9]).unwrap();
+    let mut random = Sequence(31);
+    let end = at(1 << 32, 0);
+    let (mut generator, start) = started(
+        &codec,
+        server_id,
+        end - Duration::from_millis(1500),
+        &mut random,
+    );
+    assert_eq!(start, end - Duration::from_secs(1));
+    assert_eq!(
+        generator.remaining(start),
+        Remaining::Time(Duration::from_secs(1))
+    );
+    generator.nonces = NonceSequence::timed(random_key(&mut random), 2, (1 << 32) - 1, TICK_BITS);
+    for _ in 0..4 {
+        generator.issue(&[], start, &mut random).unwrap();
+    }
+    assert_eq!(
+        generator.issue(&[], end, &mut random),
+        Err(IssueError::Exhausted)
+    );
+    assert_eq!(
+        generator.issue(&[], end, &mut random),
+        Err(IssueError::Exhausted)
+    );
+    assert_eq!(
+        generator.remaining(end + Duration::from_secs(9)),
+        Remaining::Time(Duration::ZERO)
+    );
+    // A generator started after the end issues nothing.
+    let mut late = ConnectionIdGenerator::new(codec.clone(), server_id, end, &mut random).unwrap();
+    assert_eq!(
+        late.issue(&[], end + Duration::from_secs(1), &mut random),
+        Err(IssueError::Exhausted)
+    );
+}
+
+/// One ciphertext-only statistic against the four-pass scheme, which a tick in clear within the plaintext would raise and the mask does not. It checks only this statistic, not that the mask is strong: a linear mask passes it too, so [`the_mask_is_splitmix64`] and [`time_prefixed_nonces_keep_their_layout`] pin the mask itself.
+///
+/// When every plaintext of a tick shares its left half, a collision in the second pass's left half, about one pair in `2^h` for halves of `h` bits, carries the plaintexts' right-half difference into the ciphertexts' right halves; tick bits there make that difference known to whoever knows when each identifier was issued. On a 1 + 4 byte configuration (h = 20) with a 16-bit tick, whose top eleven bits fill the left half with the server identifier and reserved bit and whose low five start the right half, 32 ticks of 2^15 identifiers give a χ² over 31 degrees of freedom that rises by about 36 a server identifier with the tick in clear. Summed over 8 server identifiers it should stay near 248 ± 22 for the masked tick and for nonces without a tick.
+///
+/// Every tick issues all 2^15 counts, so the plaintexts of a tick are the same whatever the permutation key, and the clear and masked statistics depend only on the codec key, fixed here: they are one sample under one key, 534 and 252, rather than a test over keys. Only nonces without a tick vary with the random source.
+#[test]
+fn the_masked_tick_passes_the_left_half_collision_statistic() {
+    const SERVERS: u8 = 8;
+    const TICK: u64 = 0x5a5 << 5;
+    let codec = codec(1, 4, 0, KEY);
+    let mut random = Sequence(0x5eed);
+    let statistic = |random: &mut Sequence,
+                     nonce: &mut dyn FnMut(
+        &mut ConnectionIdGenerator,
+        u64,
+        &mut Sequence,
+    ) -> ConnectionId| {
+        let mut total = 0.0;
+        for server in 0..SERVERS {
+            let server_id = ServerId::new(&[server]).unwrap();
+            let mut generator =
+                ConnectionIdGenerator::new(codec.clone(), server_id, EPOCH, random).unwrap();
+            let mut buckets = [0f64; 32];
+            for tick in 0..32 {
+                for _ in 0..1 << 15 {
+                    let identifier = nonce(&mut generator, tick, random);
+                    let block = identifier[1..6]
+                        .iter()
+                        .fold(0u64, |block, byte| block << 8 | u64::from(*byte));
+                    buckets[((block >> 15 & 31) ^ tick) as usize] += 1.0;
+                }
+            }
+            let expected = f64::from(1u32 << 15);
+            total += buckets
+                .iter()
+                .map(|observed| (observed - expected).powi(2) / expected)
+                .sum::<f64>();
+        }
+        total
+    };
+    // The tick in clear: [reserved][tick][count], built here to show the statistic detects it.
+    let clear = statistic(&mut random, &mut |generator, tick, _| {
+        let count = generator.nonces.next;
+        generator.nonces.next = (count + 1) % (1 << 15);
+        let head = ((TICK | tick) << 15 | count) as u32;
+        generator
+            .codec
+            .encode(&generator.server_id, &head.to_be_bytes(), 0, &[])
+            .unwrap()
+    });
+    let masked = statistic(&mut random, &mut |generator, tick, random| {
+        if tick == 0 && generator.nonces.ticks.is_none() {
+            generator.nonces = NonceSequence::timed(random_key(random), 15, TICK, 16);
+        }
+        generator.issue(&[], at(TICK | tick, 0), random).unwrap()
+    });
+    let without_tick = statistic(&mut random, &mut |generator, _, random| {
+        generator.issue(&[], EPOCH, random).unwrap()
+    });
+    assert!(
+        clear > 336.0,
+        "the tick in clear is distinguishable: {clear}"
+    );
+    assert!(masked < 336.0, "the masked tick: {masked}");
+    assert!(
+        without_tick < 336.0,
+        "nonces without a tick: {without_tick}"
     );
 }
 
@@ -161,24 +571,32 @@ fn random_and_unroutable_identifiers() {
     }
 }
 
-/// Two instances issuing under the same server identifier and key, such as a process and its restart, share nothing but their random permutation keys, so their nonces coincide only as two independent random permutations of the space do: `n₁ n₂ / 2^bits` in expectation. This checks that rate on a small space, and that the bound is the only protection between instances.
+/// Two instances issuing under the same server identifier and key, such as a process and its restart, share nothing but their random permutation keys, so their nonces coincide only as two independent random permutations of the space do: `n₁ n₂ / 2^bits` in expectation. This checks that rate on a small space, the only protection between instances whose nonces have no tick.
 #[test]
 fn instances_collide_at_the_random_permutation_rate() {
     const BITS: u32 = 12;
     const ISSUED: u64 = 64;
     const TRIALS: u32 = 400;
+    let codec = codec(3, 4, 0, ServerIdProtection::ClearText);
+    let server_id = ServerId::new(&[7, 8, 9]).unwrap();
     let mut random = Sequence(0xdead_beef_cafe_f00d);
     let mut collisions = 0u32;
     for _ in 0..TRIALS {
-        let mut keys = [[0u8; 16]; 2];
-        for key in &mut keys {
-            crate::RandomSource::fill(&mut random, key);
-        }
-        let [first, second] = keys.map(|key| NonceSequence::new(key, BITS));
-        let first: BTreeSet<u64> = (0..ISSUED).map(|count| first.permute(count)).collect();
-        collisions += (0..ISSUED)
-            .filter(|&count| first.contains(&second.permute(count)))
-            .count() as u32;
+        let issue = |random: &mut Sequence| {
+            let mut generator =
+                ConnectionIdGenerator::new(codec.clone(), server_id, EPOCH, random).unwrap();
+            // The count is cut, and the key is the one the generator drew.
+            generator.nonces.bits = BITS;
+            (0..ISSUED)
+                .map(|_| {
+                    let identifier = generator.issue(&[], EPOCH, random).unwrap();
+                    codec.decode(&identifier).unwrap().nonce().to_vec()
+                })
+                .collect::<BTreeSet<Vec<u8>>>()
+        };
+        let first = issue(&mut random);
+        let second = issue(&mut random);
+        collisions += first.intersection(&second).count() as u32;
     }
     // The expectation is 64 × 64 / 4096 = 1 a trial; over 400 trials the mean's standard deviation is 0.05.
     let mean = f64::from(collisions) / f64::from(TRIALS);
@@ -186,28 +604,4 @@ fn instances_collide_at_the_random_permutation_rate() {
         (0.75..1.25).contains(&mean),
         "mean collisions a trial {mean}"
     );
-}
-
-#[test]
-fn instances_differ_by_their_random_source_alone() {
-    let codec = codec(3, 8, 0, ServerIdProtection::Encrypted([0x42; 16]));
-    let server_id = ServerId::new(&[7, 8, 9]).unwrap();
-    let issue = |seed: u64| -> Vec<ConnectionId> {
-        let mut random = Sequence(seed);
-        let mut generator =
-            ConnectionIdGenerator::new(codec.clone(), server_id, &mut random).unwrap();
-        (0..1000)
-            .map(|_| generator.issue(&[], &mut random).unwrap())
-            .collect()
-    };
-    let nonces = |identifiers: &[ConnectionId]| -> BTreeSet<Vec<u8>> {
-        identifiers
-            .iter()
-            .map(|identifier| codec.decode(identifier).unwrap().nonce().to_vec())
-            .collect()
-    };
-    // A restart drawing a new key from its source shares no nonce with the first instance at this size, as the bound predicts (10⁶ / 2⁶³).
-    assert!(nonces(&issue(1)).is_disjoint(&nonces(&issue(2))));
-    // An instance whose source repeats, such as a simulation reusing its seed, repeats every nonce: the source must be unpredictable and differ per instance.
-    assert_eq!(issue(3), issue(3));
 }

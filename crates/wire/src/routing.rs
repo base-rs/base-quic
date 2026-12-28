@@ -100,6 +100,20 @@ pub struct RoutingConfiguration {
     pub protection: ServerIdProtection,
 }
 
+impl RoutingConfiguration {
+    /// Base's default configuration under `codepoint`, encrypted with `key`: a 3-byte server identifier, for up to 16 million servers, and an 8-byte nonce, the smallest whose nonces carry a tick and so stay unique across restarts that follow one another ([`ConnectionIdGenerator`](crate::ConnectionIdGenerator)). Identifiers are 12 bytes.
+    pub fn encrypted(codepoint: Codepoint, key: [u8; 16]) -> Self {
+        Self {
+            codepoint,
+            server_id_size: 3,
+            nonce_size: 8,
+            server_use_size: 0,
+            self_described_size: false,
+            protection: ServerIdProtection::Encrypted(key),
+        }
+    }
+}
+
 /// Why a [`RoutingConfiguration`] cannot be used.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum RoutingConfigurationError {
