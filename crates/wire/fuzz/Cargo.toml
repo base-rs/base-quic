@@ -8,8 +8,16 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+base-quic = { path = "../../.." }
 base-quic-wire = { path = ".." }
 libfuzzer-sys = "0.4.13"
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/frame.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "header"
