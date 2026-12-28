@@ -21,6 +21,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
+name = "base-quic"
+version = "0.0.0"
+dependencies = [
+ "base-quic-wire",
+]
+
+[[package]]
 name = "base-quic-wire"
 version = "0.0.0"
 dependencies = [
@@ -32,6 +39,7 @@ dependencies = [
 name = "base-quic-wire-fuzz"
 version = "0.0.0"
 dependencies = [
+ "base-quic",
  "base-quic-wire",
  "libfuzzer-sys",
 ]
