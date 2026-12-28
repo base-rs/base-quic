@@ -2,8 +2,8 @@
 // Copyright, 2026, by Samuel Williams.
 
 use super::{
-    ConnectionIdGenerator, GeneratorError, IssueError, NonceSequence, Remaining, TICK_BITS, mix,
-    random_key,
+    ClockBehind, ConnectionIdGenerator, GeneratorError, IssueError, NonceSequence, Remaining,
+    TICK_BITS, mix, random_key,
 };
 use crate::{
     Codepoint, ConnectionId, ConnectionIdCodec, ConnectionIdCodecs, RoutingConfiguration, ServerId,
@@ -375,12 +375,28 @@ fn renews_its_tick_when_the_count_runs_out() {
     for _ in 0..16 {
         assert_eq!(issue(&mut generator, at(45, 200), &mut random), Ok(45));
     }
-    // A clock stepped back below the tick, or even the epoch, waits for the tick after the last.
+    // The tick after the last, within a second of the clock, is waited for.
     assert_eq!(
-        issue(&mut generator, EPOCH - Duration::from_secs(1), &mut random),
+        issue(&mut generator, at(45, 900), &mut random),
         Err(IssueError::NotBefore(at(46, 0)))
     );
     assert_eq!(issue(&mut generator, at(46, 0), &mut random), Ok(46));
+    assert_eq!(generator.clock_behind(), ClockBehind::default());
+    // A clock stepped back below the epoch is issued on, on the tick after the last.
+    for _ in 0..15 {
+        assert_eq!(issue(&mut generator, at(46, 0), &mut random), Ok(46));
+    }
+    assert_eq!(
+        issue(&mut generator, EPOCH - Duration::from_secs(1), &mut random),
+        Ok(47)
+    );
+    assert_eq!(
+        generator.clock_behind(),
+        ClockBehind {
+            count: 1,
+            largest: Duration::from_secs(48)
+        }
+    );
     // Each full tick permutes its counts in another order, under its own key; two orders of 16 agree by chance once in 16!.
     let orders: Vec<&[u32]> = counts.chunks(16).take(3).collect();
     for order in &orders {
@@ -604,4 +620,55 @@ fn instances_collide_at_the_random_permutation_rate() {
         (0.75..1.25).contains(&mean),
         "mean collisions a trial {mean}"
     );
+}
+
+/// A clock stepped back hours, as after a virtual machine is restored, does not stop a generator issuing: it keeps issuing on its tick, renewing to the tick after the last as counts run out, so that its own nonces never repeat, and reports how far behind the clock read. Once the clock passes its tick, nothing more is reported.
+#[test]
+fn a_clock_stepped_back_hours_keeps_issuing() {
+    let codec = codec(3, 8, 0, KEY);
+    let server_id = ServerId::new(&[7, 8, 9]).unwrap();
+    let mut random = Sequence(31);
+    let (mut generator, start) = started(&codec, server_id, at(20_000, 500), &mut random);
+    assert_eq!(start, at(20_001, 0));
+    // Few counts a tick, so that the step spans renewals.
+    generator.nonces.bits = 4;
+    let mut seen = BTreeSet::new();
+    let mut issue = |generator: &mut ConnectionIdGenerator, time, random: &mut Sequence| {
+        let identifier = generator.issue(&[], time, random)?;
+        let nonce = codec.decode(&identifier).unwrap().nonce().to_vec();
+        assert!(seen.insert(nonce.clone()), "a nonce repeats");
+        Ok::<u64, IssueError>(tick_of(&nonce, TICK_BITS))
+    };
+    for _ in 0..8 {
+        assert_eq!(
+            issue(&mut generator, at(20_001, 200), &mut random),
+            Ok(20_001)
+        );
+    }
+    // A step back of less than a second waits it out.
+    assert_eq!(
+        issue(&mut generator, at(20_000, 600), &mut random),
+        Err(IssueError::NotBefore(start))
+    );
+    assert_eq!(generator.clock_behind(), ClockBehind::default());
+    // Three hours back: 200 identifiers on ticks 20,001 to 20,013, none repeated.
+    let stepped = at(20_001 - 3 * 3600, 200);
+    let ticks: Vec<u64> = (0..200)
+        .map(|_| issue(&mut generator, stepped, &mut random).unwrap())
+        .collect();
+    assert!(ticks.is_sorted());
+    assert_eq!((ticks[0], ticks[199]), (20_001, 20_013));
+    assert_eq!(
+        generator.clock_behind(),
+        ClockBehind {
+            count: 200,
+            largest: at(20_013, 0) - stepped
+        }
+    );
+    // Once the clock is past the tick again, identifiers are issued as before, and none is reported.
+    assert_eq!(
+        issue(&mut generator, at(20_014, 100), &mut random),
+        Ok(20_014)
+    );
+    assert_eq!(generator.clock_behind().count, 200);
 }
