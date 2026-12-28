@@ -8,17 +8,17 @@
 //! - [`frame`]: the frames of RFC 9000 and RFC 9221, read from decrypted payloads without copying and written into packets.
 //! - [`transport_parameters`]: the parameters each endpoint sends in its handshake, with their defaults and checks.
 //! - [`TransportErrorCode`]: the codes a connection closes with.
+//! - [`protection`]: packet and header protection, in place, with the keys of a [`tls`] provider.
 
-#![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-#[cfg(test)]
-extern crate std;
-
 mod error;
 pub mod frame;
+pub mod protection;
 pub mod transport_parameters;
 
+/// QUIC's provider-neutral TLS interface, from base-endpoint: the providers a connection's handshake and keys come from.
+pub use base_endpoint::tls::quic as tls;
 pub use base_quic_wire as wire;
 pub use error::TransportErrorCode;
