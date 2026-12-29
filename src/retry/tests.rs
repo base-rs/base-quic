@@ -423,7 +423,7 @@ fn a_token_is_accepted_only_from_its_address_for_its_connection_within_its_lifet
             invalid
         );
     }
-    // Its lifetime, from the millisecond it was issued, and not before it.
+    // Its lifetime either side of the millisecond it was issued, so that clocks that lag one another agree.
     assert_eq!(
         tokens.validate(
             &token,
@@ -438,7 +438,16 @@ fn a_token_is_accepted_only_from_its_address_for_its_connection_within_its_lifet
         invalid
     );
     assert_eq!(tokens.validate(&token, &next, address(), TIME), accepted);
-    for before in [Duration::from_millis(1), Duration::from_secs(365 * 86_400)] {
+    assert_eq!(
+        tokens.validate(
+            &token,
+            &next,
+            address(),
+            TIME - LIFETIME + Duration::from_millis(1)
+        ),
+        accepted
+    );
+    for before in [LIFETIME, Duration::from_secs(365 * 86_400)] {
         assert_eq!(
             tokens.validate(&token, &next, address(), TIME - before),
             invalid
@@ -567,15 +576,16 @@ fn an_altered_or_foreign_token_is_refused() {
         tokens.validate(&[&token[..], &[0]].concat(), &next, address(), TIME),
         invalid
     );
+    // Marked, but of a size this server's tokens never are.
+    let unrecognised = Err(TokenError::Unrecognised);
     assert_eq!(
         tokens.validate(&token[..TOKEN_OVERHEAD - 1], &next, address(), TIME),
-        invalid
+        unrecognised
     );
     assert_eq!(
         tokens.validate(&[token[0]; TOKEN_OVERHEAD + 21], &next, address(), TIME),
-        invalid
+        unrecognised
     );
-    let unrecognised = Err(TokenError::Unrecognised);
     assert_eq!(tokens.validate(b"", &next, address(), TIME), unrecognised);
     assert_eq!(
         tokens.validate(&[0; 37], &next, address(), TIME),

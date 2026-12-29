@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! A server whose token keys change after a confidentiality limit the fuzzer chooses issues Retries for fields the fuzzer chooses, then the fuzzer alters one of the tokens or the Retry, or presents the token from another address, for another version or identifier, or at another time, before or after it was issued. The token is accepted exactly when nothing changed, its key is the current one or the one before, and it is within its lifetime, giving back the original identifier, and is otherwise refused as unrecognised exactly when its format byte's high bits changed. The Retry verifies exactly when unaltered. Arbitrary tokens are refused without a panic, and accepted only if issued and still current.
+//! A server whose token keys change after a confidentiality limit the fuzzer chooses issues Retries for fields the fuzzer chooses, then the fuzzer alters one of the tokens or the Retry, or presents the token from another address, for another version or identifier, or at another time, before or after it was issued. The token is accepted exactly when nothing changed, its key is the current one or the one before, and it is within its lifetime, giving back the original identifier, and is otherwise refused as unrecognised exactly when its format byte's high bits changed or its size is not one a token has. The Retry verifies exactly when unaltered. Arbitrary tokens are refused without a panic; since the keys come from a hash of the whole input, they include those bytes, and the fuzzer cannot make them an issued token.
 
 #![no_main]
 
@@ -186,7 +186,7 @@ fuzz_target!(|data: &[u8]| {
         3 => from = input.byte() % 4,
         _ => {}
     }
-    // Up to twice the lifetime before or after the Retry was issued.
+    // Up to twice the lifetime before or after the Retry was issued; within the lifetime either side, it is accepted.
     let offset = i64::from(i16::from_le_bytes([input.byte(), input.byte()]));
     let elapsed = offset * 2 * LIFETIME.as_millis() as i64 / 32768;
     let time = shifted(TIME, elapsed);
@@ -197,12 +197,13 @@ fuzz_target!(|data: &[u8]| {
         && presented_version == version
         && destination == source
         && client(from) == client(issued_at);
-    let within = (0..LIFETIME.as_millis() as i64).contains(&elapsed);
+    let within = elapsed.unsigned_abs() < LIFETIME.as_millis() as u64;
     if unchanged && held(pick) && within {
         assert_eq!(result, Ok(ConnectionId::new(&original).unwrap()));
     } else if token
         .first()
         .is_none_or(|&format| format & !1 != issued[pick][0] & !1)
+        || !(33..=53).contains(&token.len())
     {
         assert_eq!(result, Err(TokenError::Unrecognised));
     } else {
@@ -222,7 +223,7 @@ fuzz_target!(|data: &[u8]| {
         );
     }
 
-    // Whatever remains is a token presented as it is, accepted only if issued and its key held.
+    // Whatever remains is a token presented as it is, which the keys, hashed from it too, never accept.
     let rest = input.0;
     let next = initial(version, &source, rest);
     let next = long_packet(&next).unwrap();

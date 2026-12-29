@@ -16,15 +16,15 @@
 //! - sealed: the time it was issued, in milliseconds, and the client's original destination identifier;
 //! - the AEAD's tag.
 //!
-//! The associated data binds the token to the QUIC version, the client's address and port, and the identifier the server chose, to which the client sends its next Initial packets. A token of 33 to 53 bytes results. The client's source identifier is not bound: the client must not change it after a Retry ([RFC 9000 §17.2.5.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2.5.2)), but a server need not check, and binding it would cost its bytes and a size field in every token.
+//! The associated data binds the token to the QUIC version, the client's address and port, and the identifier the server chose, to which the client sends its next Initial packets. A token of 33 to 53 bytes results. The client's source identifier is not bound: the client must not change it after a Retry ([RFC 9000 §17.2.5.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2.5.2)), but a server need not check it, and binding it would add to the associated data of every seal and open for no requirement.
 //!
-//! The key changes after sealing as many tokens as its confidentiality limit allows, 2²³ for AES-128-GCM, which Initial keys always use ([RFC 9001 §5.2](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.2)). Its integrity limit, 2⁵² forgeries, is out of reach, so tokens that fail to open are not counted. Tokens sealed under the key before it are still accepted, and older ones are not. The secret is not kept, so tokens do not outlive the [`RetryTokens`] that issued them, and servers that share clients do not accept each other's; for the same reason, time is the caller's monotonic clock, which no step of the wall clock moves.
+//! The key changes after sealing as many tokens as its confidentiality limit allows, 2²³ for AES-128-GCM, which Initial keys always use ([RFC 9001 §5.2](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.2)). Its integrity limit, 2⁵² forgeries, is out of reach, so tokens that fail to open are not counted. Tokens sealed under the key before it are still accepted, and older ones are not. The secret is not kept, so tokens do not outlive the [`RetryTokens`] that issued them, and servers that share clients do not accept each other's; for the same reason, time is the caller's monotonic clock, which no step of the wall clock moves. A token is accepted within its lifetime either side of the time it was issued, so that callers whose clocks lag one another's by less than that agree, and a replayed token is accepted for at most twice its lifetime.
 //!
 //! ## Why the token's prefix and the identifiers' sizes are not associated data
 //!
-//! AES-GCM authenticates the size of the associated data and of the ciphertext, not only their bytes. The associated data is a fixed 22 bytes followed by the server's identifier, so its size fixes where that identifier ends; the ciphertext is a fixed 8 bytes followed by the original destination identifier, so the token's size fixes that one. Truncating, extending or moving bytes between the two is a forgery. The associated data is rebuilt from the Initial header the server parsed, never read from the token.
+//! An AEAD authenticates the associated data and the ciphertext as whole strings, their sizes included; AES-GCM does so through its final block, which holds both sizes. The associated data is a fixed 22 bytes followed by the server's identifier, so its size fixes where that identifier ends; the ciphertext is a fixed 8 bytes followed by the original destination identifier, so the token's size fixes that one. Truncating, extending or moving bytes between the two is a forgery. The associated data is rebuilt from the Initial header the server parsed, never read from the token.
 //!
-//! The prefix needs no authentication of its own. The nonce becomes the AEAD's as the IV exclusive-or'd with its 64 bits, distinct for each count, so a changed nonce is a forgery under the same key. The generation bit only chooses between two keys from independent secrets, so a token presented under the other one is a forgery too, even two rotations later, when the bit names a newer key; only a random source that repeated a secret would make the bit malleable. The high bits are refused before any key is used.
+//! The prefix needs no authentication of its own. The nonce becomes the AEAD's as the IV exclusive-or'd with the count, over all 64 bits for the default provider, so a changed nonce is a forgery under the same key; a provider that used only the 62 bits of a packet number ([RFC 9001 §5.3](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.3)) would leave the top two malleable, which changes nothing the token holds, since every count stays below 2³². The generation bit only chooses between two keys from independent secrets, so a token presented under the other one is a forgery too, even two rotations later, when the bit names a newer key; only a random source that repeated a secret would make the bit malleable. The high bits are refused before any key is used.
 
 use crate::protection::{TAG_SIZE, tls_version};
 use crate::tls::{PacketKey, QuicAccept, QuicConnect, QuicSession, Version as TlsVersion};
@@ -43,7 +43,7 @@ mod tests;
 /// The most bytes that precede a Retry packet in its pseudo-packet: the size of the client's original destination identifier, and the identifier ([RFC 9001 §5.8](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.8)).
 pub const PSEUDO_PACKET_PREFIX_SIZE: usize = 1 + ConnectionId::SIZE_LIMIT;
 
-/// The largest Retry packet [`verify`] checks, in bytes: the largest UDP payload of a 1500-byte IPv4 path. A server's Retry carries one token, which for this module's servers is at most 53 bytes; a larger Retry fails to verify.
+/// The largest Retry packet [`verify`] checks, in bytes: the largest UDP payload of a 1500-byte IPv4 path. A server's Retry carries one token, which for this module's servers is at most 53 bytes; a Retry larger than this limit fails to verify.
 pub const RETRY_SIZE_LIMIT: usize = 1472;
 
 /// The size of the secret a [`RetryTokens`] key is derived from, in bytes: the longest connection identifier, which is what a provider derives Initial keys from.
@@ -69,7 +69,7 @@ const ASSOCIATED_DATA_SIZE_LIMIT: usize = 4 + ADDRESS_SIZE + ConnectionId::SIZE_
 
 /// Whether a client of `version` accepts `packet` as a Retry answering its Initial packets to `original_destination`: it is a Retry of `version` ([RFC 9369 §4.1](https://www.rfc-editor.org/rfc/rfc9369.html#section-4.1)) whose integrity tag the provider computes the same ([RFC 9001 §5.8](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.8)), its source identifier differs from `original_destination` ([RFC 9000 §17.2.5.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2.5.1)), and it is at most [`RETRY_SIZE_LIMIT`] bytes. [`LongPacket::parse`] has already refused a Retry without a token.
 ///
-/// The packet is copied after the identifier into a zeroed buffer on the stack, since the provider computes the tag over the two together; a client verifies one Retry for each connection attempt at most. The tags are compared in constant time, so that an attacker who forges Retry packets without seeing the client's Initial learns nothing of the tag from how long a refusal takes.
+/// The packet is copied after the identifier into a zeroed buffer on the stack, since the provider computes the tag over the two together; zeroing it is cheap beside the tag, which every Retry the client receives costs. The tags are compared in constant time, so that an attacker who forges Retry packets without seeing the client's Initial learns nothing of the tag from how long a refusal takes.
 ///
 /// # Errors
 ///
@@ -133,7 +133,7 @@ pub struct RetryTokens<A: QuicAccept> {
 }
 
 impl<A: QuicAccept> RetryTokens<A> {
-    /// Keys for tokens that `provider`'s AEAD seals, under secrets from `random`, accepted for `lifetime` after they are issued, counted in whole milliseconds; `provider` also computes the Retry tags. Clients return a Retry token after a round trip, so a few seconds is enough ([RFC 9000 §8.1.4](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.1.4)).
+    /// Keys for tokens that `provider`'s AEAD seals, under secrets from `random`, accepted for `lifetime` either side of when they were issued, rounded down to whole milliseconds; `provider` also computes the Retry tags. Clients return a Retry token after a round trip, so a few seconds is enough ([RFC 9000 §8.1.4](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.1.4)).
     ///
     /// `random` must be unpredictable, such as the operating system's, since anyone who could predict a secret could forge tokens for any address.
     ///
@@ -159,7 +159,7 @@ impl<A: QuicAccept> RetryTokens<A> {
 
     /// Writes into `output` a Retry answering `initial`, the long header of a client's Initial packet from `address`, returning the Retry, which starts [`PSEUDO_PACKET_PREFIX_SIZE`] bytes into `output`: the bytes before it hold the pseudo-packet's prefix, so that the provider computes the tag without a copy. The Retry's source identifier is `source`, the server's choice, to which the client sends its next Initial packets, and its unused bits are four of the token's tag.
     ///
-    /// `time` is the caller's monotonic clock, as a duration since an epoch that stays the same for the life of these keys, such as when they were made. `random` gives the next key's secret once the current key has sealed as many tokens as it may, and must be unpredictable, as for [`new`](Self::new).
+    /// `time` is the caller's monotonic clock, as a duration since an epoch that stays the same for the life of these keys, such as when they were made; callers that share these keys share the clock, and may lag one another by less than the lifetime. `random` gives the next key's secret once the current key has sealed as many tokens as it may, and must be unpredictable, as for [`new`](Self::new).
     ///
     /// # Errors
     ///
@@ -218,7 +218,7 @@ impl<A: QuicAccept> RetryTokens<A> {
         )
     }
 
-    /// Checks `token`, from a client's Initial packet whose long header is `initial`, from `address` at `time` on the caller's monotonic clock, as for [`retry`](Self::retry). Returns the client's original destination identifier if this server issued it, under its current key or the one before, to that address for that version and destination identifier, no later than `time` and less than its lifetime before.
+    /// Checks `token`, from a client's Initial packet whose long header is `initial`, from `address` at `time` on the caller's monotonic clock, as for [`retry`](Self::retry). Returns the client's original destination identifier if this server issued it, under its current key or the one before, to that address for that version and destination identifier, less than its lifetime before or after `time`.
     ///
     /// The checks that can fail on a token's secret contents run after the AEAD authenticates it, so that timing shows only whether it did.
     ///
@@ -238,8 +238,9 @@ impl<A: QuicAccept> RetryTokens<A> {
         if format & !1 != RETRY_FORMAT {
             return Err(TokenError::Unrecognised);
         }
+        // A marked token of another size is not one this server issued.
         if !(TOKEN_OVERHEAD..=TOKEN_OVERHEAD + ConnectionId::SIZE_LIMIT).contains(&token.len()) {
-            return Err(TokenError::Invalid);
+            return Err(TokenError::Unrecognised);
         }
         let key = if format & 1 == self.generation {
             &self.current
@@ -263,11 +264,7 @@ impl<A: QuicAccept> RetryTokens<A> {
             .map_err(|_| TokenError::Invalid)?;
         let (issued, original_destination) = plaintext.split_at(TIME_SIZE);
         let issued = u64::from_be_bytes(issued.try_into().expect("the time is 8 bytes"));
-        // A token from after `time` was not issued under this clock.
-        if milliseconds(time)
-            .checked_sub(issued)
-            .is_none_or(|age| age >= self.lifetime)
-        {
+        if milliseconds(time).abs_diff(issued) >= self.lifetime {
             return Err(TokenError::Invalid);
         }
         Ok(ConnectionId::new(original_destination)
@@ -290,7 +287,7 @@ impl<A: QuicAccept> fmt::Debug for RetryTokens<A> {
 /// Why a server does not accept a token from a client's Initial packet.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum TokenError {
-    /// The token is not marked as a Retry token: it may come from another server, or from a `NEW_TOKEN` frame. The server proceeds as for an Initial packet without a token ([RFC 9000 §8.1.3](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.1.3)), with a Retry if it validates addresses. Tokens this crate issues in `NEW_TOKEN` frames will carry another mark.
+    /// The token is not marked as a Retry token, or is not of a size this server's are: it may come from another server, or from a `NEW_TOKEN` frame. The server proceeds as for an Initial packet without a token ([RFC 9000 §8.1.3](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.1.3)), with a Retry if it validates addresses. Tokens this crate issues in `NEW_TOKEN` frames will carry another mark.
     Unrecognised,
     /// The token is marked as a Retry token, but is not one to accept: altered, sealed under a key this server no longer holds, returned from another address or for another version or destination identifier, or outside its lifetime. The client accepts no second Retry, so the server closes the connection with `INVALID_TOKEN` ([RFC 9000 §8.1.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.1.2)). Of the tokens of 33 to 53 bytes that other servers issue, about one in 128 carries the mark by chance, and is refused so.
     Invalid,
@@ -362,7 +359,7 @@ fn assemble<'o, A: QuicAccept>(
         .ok_or_else(invalid)?;
     let header_size = fields.encode(packet).ok_or_else(invalid)?;
     let (token_size, unused_bits) = token(&mut packet[header_size..]).ok_or_else(invalid)?;
-    packet[0] |= unused_bits;
+    packet[0] |= unused_bits & 0x0f;
     let end = PSEUDO_PACKET_PREFIX_SIZE + header_size + token_size;
     if output.len() < end + RETRY_INTEGRITY_TAG_SIZE {
         return Err(invalid());
