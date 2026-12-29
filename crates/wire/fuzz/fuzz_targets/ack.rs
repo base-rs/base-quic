@@ -19,8 +19,9 @@ use std::time::Duration;
 
 const DELAY: Duration = Duration::from_millis(25);
 
-/// The size of an ACK frame's first range, whose values stay below 2^14 and delay below 2^30: and of the frame with all of them, each range taking at most four bytes after it.
+/// The size of an ACK frame's first range at most, whose values stay below 2^14 and delay below 2^30.
 const FIRST_RANGE_SIZE: usize = 16;
+/// The size of an ACK frame of every range kept at most, each taking at most four bytes after the first.
 const FULL_SIZE: usize = FIRST_RANGE_SIZE + 4 * RANGE_COUNT_LIMIT;
 
 /// The set's ranges, the highest first.
@@ -44,6 +45,18 @@ struct Waiting {
     since: Option<Duration>,
     count: u32,
     immediate: bool,
+}
+
+/// Checks that an acknowledgment is due exactly when the model says, while no range was forgotten, and at least as soon after.
+fn check_deadline(received: &ReceivedPackets, waiting: &Waiting, exceeded: bool) {
+    let deadline = received.ack_deadline(DELAY);
+    match waiting.since {
+        Some(since) if waiting.immediate => assert_eq!(deadline, Some(since)),
+        Some(since) if !exceeded => assert_eq!(deadline, Some(since + DELAY)),
+        // Once a range was forgotten, a packet may count as after a gap that the set fills.
+        Some(since) => assert!(deadline == Some(since) || deadline == Some(since + DELAY)),
+        None => assert_eq!(deadline, None),
+    }
 }
 
 fuzz_target!(|input: &[u8]| {
@@ -105,7 +118,7 @@ fuzz_target!(|input: &[u8]| {
             if operation[2] & 1 == 0 {
                 continue;
             }
-            received.on_ack_sent(encoding.range_count);
+            received.on_ack_sent(encoding);
             let all_listed = waiting
                 .packets
                 .iter()
@@ -116,9 +129,14 @@ fuzz_target!(|input: &[u8]| {
             } else if !exceeded {
                 assert!(received.has_unacknowledged());
             }
+            // Room for every range kept lists every packet that can still be acknowledged.
+            if output.len() >= FULL_SIZE {
+                assert!(!received.has_unacknowledged());
+            }
             if !received.has_unacknowledged() {
                 waiting = Waiting::default();
             }
+            check_deadline(&received, &waiting, exceeded);
             continue;
         }
         let duplicate = received.is_duplicate(number);
@@ -159,13 +177,6 @@ fuzz_target!(|input: &[u8]| {
             waiting.immediate |= reordered || waiting.count >= 2;
             waiting.since = Some(waiting.since.map_or(at, |since| since.min(at)));
         }
-        let deadline = received.ack_deadline(DELAY);
-        match waiting.since {
-            Some(since) if waiting.immediate => assert_eq!(deadline, Some(since)),
-            Some(since) if !exceeded => assert_eq!(deadline, Some(since + DELAY)),
-            // Once a range was forgotten, a packet may count as after a gap that the set fills.
-            Some(since) => assert!(deadline == Some(since) || deadline == Some(since + DELAY)),
-            None => assert_eq!(deadline, None),
-        }
+        check_deadline(&received, &waiting, exceeded);
     }
 });

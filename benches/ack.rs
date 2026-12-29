@@ -31,7 +31,7 @@ fn receive(packets: &mut ReceivedPackets, output: &mut [u8], iteration: u64, val
     }
     if iteration % 2 == 1 {
         let encoding = packets.encode_ack(output, time, 3).unwrap();
-        packets.on_ack_sent(black_box(encoding).range_count);
+        packets.on_ack_sent(black_box(encoding));
     }
 }
 

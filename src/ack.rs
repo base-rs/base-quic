@@ -3,7 +3,7 @@
 
 //! The packets a connection has received in one packet number space: which to drop as duplicates ([RFC 9000 §12.3](https://www.rfc-editor.org/rfc/rfc9000.html#section-12.3)), and when and how to acknowledge them ([§13.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2)).
 //!
-//! A connection keeps one [`ReceivedPackets`] for each space. Once a packet opens, it drops the packet if [`is_duplicate`](ReceivedPackets::is_duplicate), and otherwise processes its frames and records it with [`insert`](ReceivedPackets::insert). It sends an ACK frame by [`ack_deadline`](ReceivedPackets::ack_deadline), and may add one to a packet it sends sooner. It writes the frame with [`encode_ack`](ReceivedPackets::encode_ack), and once the packet carrying it is sent, calls [`on_ack_sent`](ReceivedPackets::on_ack_sent), so that a frame written into a packet that is then abandoned leaves the acknowledgment due.
+//! A connection keeps one [`ReceivedPackets`] for each space. Once a packet opens, it drops the packet if [`is_duplicate`](ReceivedPackets::is_duplicate), and otherwise processes its frames and records it with [`insert`](ReceivedPackets::insert). It sends an ACK frame by [`ack_deadline`](ReceivedPackets::ack_deadline), and may add one to a packet it sends sooner. It writes the frame with [`encode_ack`](ReceivedPackets::encode_ack), and once the packet carrying it is sent, calls [`on_ack_sent`](ReceivedPackets::on_ack_sent) before it records another packet, so that a frame written into a packet that is then abandoned leaves the acknowledgment due.
 //!
 //! # Bounds
 //!
@@ -125,7 +125,7 @@ impl ReceivedPackets {
             if ack_eliciting {
                 let gap = self
                     .largest_ack_eliciting
-                    .map_or(start > 0, |largest| start > largest);
+                    .map_or(start > 0, |largest| start > largest + 1);
                 self.largest_ack_eliciting = Some(value);
                 self.wait(gap, time);
             }
@@ -152,10 +152,10 @@ impl ReceivedPackets {
         if !ack_eliciting {
             return;
         }
-        // Acknowledge at once a packet that arrives out of order, or after a gap, so that its sender detects losses sooner (§13.2.1). Packets are missing between the largest ack-eliciting one and this one exactly when the range that holds this one does not hold that one too. The first ack-eliciting packet of a space counts as following one numbered −1, since every space starts at 0, so that it too is acknowledged at once after a gap.
+        // Acknowledge at once a packet that arrives out of order, or after a gap, so that its sender detects losses sooner (§13.2.1). Packets are missing between the largest ack-eliciting one and this one exactly when the range that holds this one starts above the packet after that one, whether or not that one was since forgotten; a packet in no range, below the floor or forgotten at once, counts as after a gap. The first ack-eliciting packet of a space counts as following one numbered −1, since every space starts at 0, so that it too is acknowledged at once after a gap.
         let reordered = match self.largest_ack_eliciting {
             Some(largest) if value < largest => true,
-            Some(largest) => start.is_none_or(|start| start > largest),
+            Some(largest) => start.is_none_or(|start| start > largest + 1),
             None => start.is_none_or(|start| start > 0),
         };
         self.largest_ack_eliciting =
@@ -175,7 +175,7 @@ impl ReceivedPackets {
         );
     }
 
-    /// When an ACK frame is due ([RFC 9000 §13.2.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2.1)): `max_ack_delay`, the endpoint's own transport parameter, after the earliest ack-eliciting packet received since the last one was sent, or when that packet was received if another calls for it sooner; `None` if no ack-eliciting packet waits. Initial and Handshake packets are acknowledged at once, with a `max_ack_delay` of zero. A packet held until its keys arrived is recorded with the time it was received, so its deadline may already have passed when they do.
+    /// When an ACK frame is due ([RFC 9000 §13.2.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2.1)): `max_ack_delay`, the endpoint's own transport parameter, after the earliest ack-eliciting packet received since the last ACK frame was sent, or when that packet was received if another calls for it sooner; `None` if no ack-eliciting packet waits. Initial and Handshake packets are acknowledged at once, with a `max_ack_delay` of zero. A packet held until its keys arrived is recorded with the time it was received, so its deadline may already have passed when they do.
     #[inline]
     pub fn ack_deadline(&self, max_ack_delay: Duration) -> Option<Duration> {
         let since = self.ack_eliciting_since?;
@@ -192,7 +192,7 @@ impl ReceivedPackets {
         self.unacknowledged.is_some()
     }
 
-    /// Writes an ACK frame for the packets received at the start of `output`, the largest ranges first, as many as fit, with the delay from when the largest was received until `time`, scaled down by `ack_delay_exponent`, the endpoint's own transport parameter.
+    /// Writes, at the start of `output`, an ACK frame for the packets received, the largest ranges first, as many as fit, with the delay from when the largest was received until `time`, scaled down by `ack_delay_exponent`, the endpoint's own transport parameter.
     ///
     /// Returns the frame's size and the count of ranges written, or `None` if no packet was received or not even the first range fits.
     pub fn encode_ack(
@@ -218,15 +218,19 @@ impl ReceivedPackets {
         AckFrame::encode(output, delay, ranges, None)
     }
 
-    /// Takes the sending of a packet carrying the ACK frame that [`encode_ack`](Self::encode_ack) wrote with `range_count` ranges, no packet having been recorded since. No acknowledgment is then due until another packet is recorded, unless the frame left out a range holding a packet recorded since the last one was sent, which another frame must then acknowledge.
-    pub fn on_ack_sent(&mut self, range_count: usize) {
+    /// Takes the sending of a packet carrying the ACK frame that [`encode_ack`](Self::encode_ack) wrote as `encoding`. No acknowledgment is then due until another packet is recorded, unless the frame left out a range holding a packet recorded since the last ACK frame was sent, which another frame must then acknowledge.
+    ///
+    /// The connection calls this once the packet is committed to be sent, before it records another packet in this space: the frame's ranges are read from those kept, so a packet recorded in between could make it seem to list one it did not.
+    pub fn on_ack_sent(&mut self, encoding: AckEncoding) {
+        let Some(lowest) = self.unacknowledged else {
+            return;
+        };
         // The frame lists the highest ranges; it acknowledges every packet waiting if it lists them all, or reaches down to the lowest packet waiting. A packet below every range was forgotten, and no frame can acknowledge it.
-        let index = self.length.saturating_sub(range_count);
+        let index = self.length.saturating_sub(encoding.range_count);
         let acknowledged = index == 0
-            || self.ranges[..self.length].get(index).is_some_and(|range| {
-                self.unacknowledged
-                    .is_none_or(|lowest| lowest >= range.start)
-            });
+            || self.ranges[..self.length]
+                .get(index)
+                .is_some_and(|range| range.start <= lowest);
         if acknowledged {
             self.unacknowledged = None;
             self.ack_eliciting_since = None;
@@ -241,7 +245,7 @@ impl ReceivedPackets {
     }
 
     /// Adds `packet_number` to the ranges, returning the start of the range that holds it, or `None` if it is below the floor or was forgotten at once, being lower than every range when they are full.
-    #[inline(never)]
+    #[inline]
     fn add(&mut self, packet_number: u64) -> Option<u64> {
         if packet_number < self.floor {
             return None;

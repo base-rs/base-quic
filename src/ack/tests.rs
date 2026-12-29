@@ -27,7 +27,7 @@ fn received(values: impl IntoIterator<Item = u64>) -> ReceivedPackets {
 fn ack(packets: &mut ReceivedPackets, time: Duration) -> (Vec<RangeInclusive<u64>>, u64) {
     let mut output = [0; 1200];
     let encoding = packets.encode_ack(&mut output, time, 3).unwrap();
-    packets.on_ack_sent(encoding.range_count);
+    packets.on_ack_sent(encoding);
     let (Frame::Ack(frame), size) = Frame::parse(&output[..encoding.size]).unwrap() else {
         panic!("an ACK frame");
     };
@@ -209,6 +209,35 @@ fn an_acknowledgment_is_due_at_once_after_a_gap_or_reordering() {
     ack(&mut packets, TIME);
     packets.insert(number(2), true, TIME);
     assert_eq!(packets.ack_deadline(DELAY), Some(TIME));
+    // Following the largest ack-eliciting packet directly once it was forgotten: none missing.
+    let limit = RANGE_COUNT_LIMIT as u64;
+    let mut packets = received([0]);
+    for index in 1..=limit {
+        packets.insert(number(2 * index), false, TIME);
+    }
+    ack(&mut packets, TIME);
+    assert!(packets.is_duplicate(number(0)));
+    packets.insert(number(1), true, TIME);
+    assert_eq!(packets.ack_deadline(DELAY), Some(TIME + DELAY));
+    // In order on a range that grew down to just after it: none missing.
+    let mut packets = received([0]);
+    for index in 1..=limit {
+        packets.insert(number(2 * index), false, TIME);
+    }
+    for index in 0..limit {
+        packets.insert(number(2 * index + 1), false, TIME);
+    }
+    ack(&mut packets, TIME);
+    packets.insert(number(2 * limit + 1), true, TIME);
+    assert_eq!(packets.ack_deadline(DELAY), Some(TIME + DELAY));
+    // And after the packet that follows it, missing: one is.
+    let mut packets = received([0]);
+    for index in 1..=limit {
+        packets.insert(number(2 * index + 1), false, TIME);
+    }
+    ack(&mut packets, TIME);
+    packets.insert(number(2), true, TIME);
+    assert_eq!(packets.ack_deadline(DELAY), Some(TIME));
     // Below the floor, as late as can be.
     let limit = RANGE_COUNT_LIMIT as u64;
     let mut packets = received((0..=limit).map(|index| 10 + 2 * index));
@@ -274,7 +303,7 @@ fn an_ack_that_leaves_out_a_range_waiting_leaves_the_acknowledgment_due() {
     let mut output = [0; 6];
     let encoding = packets.encode_ack(&mut output, TIME, 3).unwrap();
     assert_eq!(encoding.range_count, 1);
-    packets.on_ack_sent(encoding.range_count);
+    packets.on_ack_sent(encoding);
     assert!(packets.has_unacknowledged());
     assert_eq!(packets.ack_deadline(DELAY), Some(TIME));
     // The first range alone, when it holds every packet waiting: acknowledged.
@@ -282,14 +311,14 @@ fn an_ack_that_leaves_out_a_range_waiting_leaves_the_acknowledgment_due() {
     packets.insert(number(8), true, TIME);
     let encoding = packets.encode_ack(&mut output, TIME, 3).unwrap();
     assert_eq!(encoding.range_count, 1);
-    packets.on_ack_sent(encoding.range_count);
+    packets.on_ack_sent(encoding);
     assert!(!packets.has_unacknowledged());
     assert_eq!(packets.ack_deadline(DELAY), None);
     // Exactly reaching the lowest packet waiting, which starts a range.
     packets.insert(number(11), true, TIME);
     let encoding = packets.encode_ack(&mut output, TIME, 3).unwrap();
     assert_eq!(encoding.range_count, 1);
-    packets.on_ack_sent(encoding.range_count);
+    packets.on_ack_sent(encoding);
     assert!(!packets.has_unacknowledged());
     // A lower packet recorded after a higher one is still waiting when the frame lists only the higher.
     ack(&mut packets, TIME);
@@ -297,12 +326,12 @@ fn an_ack_that_leaves_out_a_range_waiting_leaves_the_acknowledgment_due() {
     packets.insert(number(4), true, TIME);
     let encoding = packets.encode_ack(&mut output, TIME, 3).unwrap();
     assert_eq!(encoding.range_count, 1);
-    packets.on_ack_sent(encoding.range_count);
+    packets.on_ack_sent(encoding);
     assert!(packets.has_unacknowledged());
-    // A frame of no ranges acknowledges nothing.
-    packets.insert(number(9), true, TIME);
-    packets.on_ack_sent(0);
-    assert!(packets.has_unacknowledged());
+    // Sending another frame with nothing waiting changes nothing.
+    ack(&mut packets, TIME);
+    packets.on_ack_sent(encoding);
+    assert!(!packets.has_unacknowledged());
 }
 
 #[test]
