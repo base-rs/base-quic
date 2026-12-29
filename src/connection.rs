@@ -1258,17 +1258,9 @@ fn var_int_size(value: u64) -> usize {
     VarInt::new(value).map_or(VarInt::SIZE_LIMIT, VarInt::size)
 }
 
-/// Checks that a server's connections accept `parameters`, as [`Connection::accept`] does, with the connection identifiers it sets at their longest.
+/// Checks that a server's connections accept `parameters`, as [`Connection::accept`] does: the identifiers it sets refuse nothing, since parameters, of a fixed size, always fit [`PARAMETERS_SIZE_LIMIT`].
 pub(crate) fn check_server_parameters(parameters: &TransportParameters) -> io::Result<()> {
-    let longest = Some(
-        ConnectionId::new(&[0; ConnectionId::SIZE_LIMIT])
-            .expect("20 bytes is an identifier's size limit"),
-    );
-    let mut parameters = *parameters;
-    parameters.original_destination_connection_id = longest;
-    parameters.initial_source_connection_id = longest;
-    parameters.retry_source_connection_id = longest;
-    encode_parameters(&parameters, &mut [0; PARAMETERS_SIZE_LIMIT]).map(drop)
+    encode_parameters(parameters, &mut [0; PARAMETERS_SIZE_LIMIT]).map(drop)
 }
 
 /// Encodes `parameters` into `output`, returning the bytes written.

@@ -302,10 +302,9 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
         else {
             return;
         };
+        // A connection's identifiers route to it alone, and may be one identifier twice.
         for identifier in identifiers {
-            if self.routes.get(&identifier) == Some(&handle) {
-                self.routes.remove(&identifier);
-            }
+            self.routes.remove(&identifier);
         }
         self.free.push(handle.0);
     }
@@ -368,10 +367,10 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
             + close
                 .encode(&mut output[payload_start..])
                 .expect("a close without a reason fits a datagram after a header");
-        // PADDING up to the sample's end.
-        let end = (payload_end + TAG_SIZE).max(packet_number_offset + PROTECTED_SIZE_LOWER_LIMIT);
+        // The packet number's byte and the frame's four reach past the sample's start, so the packet needs no padding (RFC 9001 §5.4.2).
+        let end = payload_end + TAG_SIZE;
+        debug_assert!(end >= packet_number_offset + PROTECTED_SIZE_LOWER_LIMIT);
         let packet = &mut output[..end];
-        packet[payload_end..end - TAG_SIZE].fill(0);
         layout
             .set_length(packet, end - packet_number_offset)
             .expect("the packet number and payload are at least a sample and at most a datagram");

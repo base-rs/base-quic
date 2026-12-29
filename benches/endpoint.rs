@@ -5,7 +5,7 @@
 //!
 //! The cases, each with a `direct-` baseline:
 //!
-//! - `flood`: a client's first Initial packet, without a token, answered with a Retry by an endpoint that validates addresses; directly, parsing it, issuing an identifier and writing the Retry.
+//! - `flood`: a client's first Initial packet, without a token, answered with a Retry by an endpoint that validates addresses; directly, parsing it, issuing an identifier and writing the Retry. `flood-system` is the same with the operating system's random source, which the generator draws from for each identifier, and which has no baseline.
 //! - `invalid-token`: an Initial packet with a Retry token returned from another address, answered with a close; directly, the token's check, the Initial keys, opening the packet and sealing the close.
 //! - `negotiate`: a long header of an unsupported version, answered with Version Negotiation.
 //! - `small`: an Initial packet in a datagram too small to start a connection, dropped.
@@ -25,7 +25,7 @@ use base_quic::tls::{QuicAccept, QuicConnection, Version as TlsVersion};
 use base_quic::transport_parameters::TransportParameters;
 use base_quic::wire::{
     Codepoint, ConnectionId, ConnectionIdCodec, ConnectionIdGenerator, Header, IssueError,
-    LongPacket, PacketNumber, RandomSource, RoutingConfiguration, ServerId, Version,
+    LongPacket, PacketNumber, RandomSource, RoutingConfiguration, ServerId, SystemRandom, Version,
     VersionNegotiation,
 };
 use std::collections::HashMap;
@@ -78,12 +78,21 @@ fn endpoint(
     acceptor: &Acceptor,
     validation: AddressValidation,
 ) -> (Endpoint<Acceptor, Sequence>, Timestamp) {
+    endpoint_with(acceptor, validation, Sequence(3))
+}
+
+/// An endpoint whose random source is `random`.
+fn endpoint_with<R: RandomSource>(
+    acceptor: &Acceptor,
+    validation: AddressValidation,
+    random: R,
+) -> (Endpoint<Acceptor, R>, Timestamp) {
     let tokens = RetryTokens::new(acceptor.clone(), &mut Sequence(1), LIFETIME).unwrap();
     let (generator, start) = generator(2);
     let endpoint = Endpoint::new(
         tokens,
         generator,
-        Sequence(3),
+        random,
         TransportParameters::default(),
         validation,
         &[],
@@ -239,12 +248,15 @@ fn main() {
     let parameters = TransportParameters::default();
 
     let mut flood = first.clone();
+    let (mut system, system_time) =
+        endpoint_with(&acceptor, AddressValidation::Always, SystemRandom);
     let mut small = small;
     // Accepting starts a TLS session, about a hundred times the work of the other cases, so it runs a hundredth as often.
     let heavy = (iterations / 100).max(1);
     let names = [
         "flood",
         "direct-flood",
+        "flood-system",
         "invalid-token",
         "direct-invalid-token",
         "negotiate",
@@ -290,6 +302,10 @@ fn main() {
                     )
                     .unwrap();
                 black_box(retry);
+            }),
+            "flood-system" => time(iterations, |_| {
+                let received = system.receive(&mut flood, address, system_time, &mut output);
+                assert!(matches!(received, Received::Answer(_)));
             }),
             "invalid-token" => time(iterations, |_| {
                 buffer.copy_from_slice(&with_token);

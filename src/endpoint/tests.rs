@@ -4,7 +4,7 @@
 use super::*;
 use crate::connection::{ConnectionError, State};
 use crate::support::{self, faulty::Faulty};
-use crate::tls::QuicConnection;
+use crate::tls::{QuicConnect, QuicConnection};
 use crate::wire::{
     Codepoint, ConnectionIdCodec, IssueError, LongHeader, RoutingConfiguration, ServerId,
     VersionNegotiation,
@@ -456,8 +456,10 @@ fn a_client_ignores_version_negotiation_it_should() {
     client.receive(&mut valid.clone(), TIME);
     assert_eq!(client.state(), State::Handshaking);
 
-    // A server's connection reads none.
-    host.connection(Handle(0)).receive(&mut valid.clone(), TIME);
+    // A server's connection reads none, even one that answers its identifiers.
+    let server_id = *host.connection(Handle(0)).local_id();
+    let mut to_server = negotiation(&server_id, &id(ORIGINAL_DESTINATION), &other);
+    host.connection(Handle(0)).receive(&mut to_server, TIME);
     assert_eq!(host.connection(Handle(0)).state(), State::Handshaking);
 
     // A client that has heard nothing else gives up.
@@ -496,6 +498,7 @@ fn closes_on_an_invalid_token() {
         panic!("a close from the server, not {:?}", client.error());
     };
     assert_eq!(close.error_code, TransportErrorCode::INVALID_TOKEN.0);
+    assert_eq!(close.frame_type, Some(0));
 
     // Not if the packet does not open, nor is too short to, nor if the provider fails.
     let mut altered = second.clone();
@@ -539,6 +542,33 @@ fn drops_what_starts_no_connection() {
     host.endpoint.tokens.provider().faults().start = true;
     assert_eq!(host.receive(&first, address(), time), Outcome::Dropped);
     assert_eq!(host.endpoint.connection_count(), 0);
+}
+
+#[test]
+fn accepts_an_initial_packet_that_breaks_a_rule_to_close_it() {
+    // A packet that opens, but whose first frame, HANDSHAKE_DONE, a client never sends: the connection closes with PROTOCOL_VIOLATION, and so is kept, to send the close.
+    let (connector, mut host, time) = Host::new(AddressValidation::Never);
+    let destination = id(ORIGINAL_DESTINATION);
+    let mut datagram = crafted(LongPacketType::Initial, &destination, &[], DATAGRAM_SIZE);
+    let layout_end = 1 + 4 + 1 + 8 + 1 + 4 + 1 + 2;
+    datagram[layout_end + 1] = 0x1e;
+    let keys = connector
+        .initial_keys(crate::tls::Version::V1, &destination)
+        .unwrap();
+    protection::seal(
+        &keys.local,
+        PacketNumber::new(0).unwrap(),
+        layout_end,
+        &mut datagram[..layout_end + 100],
+    )
+    .unwrap();
+    assert_eq!(
+        host.receive(&datagram, address(), time),
+        Outcome::Accepted(Handle(0))
+    );
+    let server = host.connection(Handle(0));
+    assert_eq!(server.state(), State::Closing);
+    assert!(!flush(server, TIME).is_empty());
 }
 
 #[test]

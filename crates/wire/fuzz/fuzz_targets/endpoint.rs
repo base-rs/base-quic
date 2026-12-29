@@ -474,7 +474,11 @@ fuzz_target!(|data: &[u8]| {
             _ => (|| {
                 let choice = input.byte()?;
                 // A handle removed before, and not given again, changes nothing.
-                let stale = harness.removed.iter().copied().find(|handle| !harness.handles.contains(handle));
+                let stale = harness
+                    .removed
+                    .iter()
+                    .copied()
+                    .find(|handle| !harness.handles.contains(handle));
                 if let (true, Some(handle)) = (choice & 0x80 == 0x80, stale) {
                     harness.endpoint.remove(handle);
                     assert_eq!(harness.endpoint.connection_count(), harness.handles.len());
