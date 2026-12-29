@@ -6,8 +6,8 @@ use crate::connection::{ConnectionError, State};
 use crate::support::{self, faulty::Faulty};
 use crate::tls::{QuicConnect, QuicConnection};
 use crate::wire::{
-    Codepoint, ConnectionIdCodec, IssueError, LongHeader, RoutingConfiguration, ServerId,
-    ServerIdProtection, VersionNegotiation,
+    Codepoint, ConnectionIdCodec, ConnectionIdCodecs, IssueError, LongHeader, RoutingConfiguration,
+    ServerId, ServerIdProtection, VersionNegotiation,
 };
 use base_endpoint::tls::{Acceptor, Connector};
 use std::net::Ipv4Addr;
@@ -712,6 +712,75 @@ fn a_retry_never_has_the_clients_identifier() {
     let mut changed = next.to_vec();
     changed[RETRY_ID_SIZE - 1] ^= 1;
     assert_eq!(long_header(&retry).source(), &changed[..]);
+}
+
+/// Behind a QUIC-LB balancer, a client's identifier that decodes sends its first Initial packet by decoding, so the Retry's identifier must send its next ones to the same server, which alone accepts its token: an unroutable one would take the balancer's fallback, here to another server, which would close the connection with INVALID_TOKEN.
+#[test]
+fn a_retry_brings_a_balanced_client_back() {
+    let codec = ConnectionIdCodec::new(RoutingConfiguration {
+        codepoint: Codepoint::new(2).unwrap(),
+        server_id_size: 1,
+        nonce_size: 7,
+        server_use_size: 0,
+        self_described_size: false,
+        protection: ServerIdProtection::Encrypted([0x42; 16]),
+    })
+    .unwrap();
+    let mut codecs = ConnectionIdCodecs::new();
+    codecs.insert(codec.clone());
+    let generator = |server: u8, seed| {
+        let server_id = ServerId::new(&[server]).unwrap();
+        ConnectionIdGenerator::new(codec.clone(), server_id, SYSTEM, &mut Sequence(seed)).unwrap()
+    };
+    let (connector, mut first_server, time) =
+        Host::with_generator(AddressValidation::Always, generator(1, 4), SYSTEM);
+    let (_, mut second_server, _) =
+        Host::with_generator(AddressValidation::Always, generator(2, 5), SYSTEM);
+    // Servers do not share token keys.
+    let (_, acceptor) = support::providers();
+    second_server.endpoint.tokens =
+        RetryTokens::new(Faulty::new(acceptor), &mut Sequence(9), LIFETIME).unwrap();
+    // The balancer sends an identifier that decodes to the first server to it, and any other, by its addresses, to the second.
+    let balance = |datagram: &[u8]| {
+        let server_id = codecs.server_id(long_header(datagram).destination());
+        usize::from(server_id.is_none_or(|server_id| server_id.as_bytes() != [1]))
+    };
+    let original = generator(1, 6)
+        .issue(&[], SYSTEM, &mut Sequence(7))
+        .unwrap();
+    let mut client = connect_to(&connector, original);
+    let first = flush(&mut client, TIME).remove(0);
+    assert_eq!(balance(&first), 0);
+    let Outcome::Answer(retry) = first_server.receive(&first, address(), time) else {
+        panic!("a Retry");
+    };
+    deliver(&mut client, &connector, retry);
+    let second = flush(&mut client, TIME).remove(0);
+    assert_eq!(
+        balance(&second),
+        0,
+        "the client's next Initial goes elsewhere"
+    );
+    assert_eq!(
+        first_server.receive(&second, address(), time),
+        Outcome::Accepted(Handle(0))
+    );
+    let Outcome::Answer(close) = second_server.receive(&second, address(), time) else {
+        panic!("the other server's close");
+    };
+    let close = LongPacket::parse(long_header(&close)).unwrap();
+    assert_eq!(close.packet_type(), LongPacketType::Initial);
+    // Only an identifier of the configuration's codepoint that holds its plaintext could decode; others get an unroutable identifier.
+    let mut retry_source = |destination: &[u8]| {
+        let initial = crafted(LongPacketType::Initial, destination, &[], DATAGRAM_SIZE);
+        let Outcome::Answer(retry) = first_server.receive(&initial, address(), time) else {
+            panic!("a Retry");
+        };
+        long_header(&retry).source()[0] >> 5
+    };
+    assert_eq!(retry_source(&[2 << 5; 9]), 2);
+    assert_eq!(retry_source(&[2 << 5; 8]), 0b111);
+    assert_eq!(retry_source(&[3 << 5; 9]), 0b111);
 }
 
 #[test]

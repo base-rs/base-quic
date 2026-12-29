@@ -5,7 +5,7 @@
 //!
 //! The cases, each with a `direct-` baseline:
 //!
-//! - `flood`: a client's first Initial packet, without a token, answered with a Retry by an endpoint that validates addresses; directly, parsing it, encrypting a count for the Retry's identifier and writing the Retry. `flood-system` is the same with the operating system's random source, which the Retry token's nonce draws from, and has no baseline.
+//! - `flood`: a client's first Initial packet, without a token, answered with a Retry by an endpoint that validates addresses; directly, parsing it, encrypting a count for the Retry's identifier and writing the Retry. `flood-decodable` is the same to an identifier a load balancer could decode, as an attacker can choose, so that the Retry's identifier comes from the generator. `flood-system` is the same as `flood` with the operating system's random source, which the Retry token's nonce draws from, and has no baseline.
 //! - `invalid-token`: an Initial packet with a Retry token returned from another address, answered with a close, with no limit on closes; directly, the token's check, the Initial keys, opening the packet and sealing the close. `invalid-token-limited` is the same past the limit, dropped, and has no baseline.
 //! - `negotiate`: a long header of an unsupported version, answered with Version Negotiation.
 //! - `small`: an Initial packet in a datagram too small to start a connection, dropped.
@@ -112,7 +112,7 @@ fn endpoint_with<R: RandomSource>(
 /// The first datagram of a client whose first destination identifier is `original_destination`, and the client.
 fn first_datagram(
     connector: &Connector,
-    original_destination: [u8; 8],
+    original_destination: &[u8],
 ) -> (Vec<u8>, Connection<QuicConnection>) {
     let mut client = Connection::connect(
         connector,
@@ -120,7 +120,7 @@ fn first_datagram(
         Version::V1,
         &TransportParameters::default(),
         ConnectionId::new(&[0xc1; 8]).unwrap(),
-        ConnectionId::new(&original_destination).unwrap(),
+        ConnectionId::new(original_destination).unwrap(),
         TIME,
     )
     .unwrap();
@@ -175,12 +175,14 @@ fn main() {
     let elsewhere = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 2), 4433));
     let mut output = [0; DATAGRAM_SIZE];
 
-    let (first, mut client) =
-        first_datagram(&connector, [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08]);
+    let (first, mut client) = first_datagram(
+        &connector,
+        &[0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08],
+    );
 
     // Validating: the flood of Initial packets without a token, and a token returned from elsewhere, to an endpoint with a connection, so that its routes are not empty, which a map would answer without hashing.
     let (mut validating, time_now) = endpoint(&acceptor, AddressValidation::Always);
-    let (other_first, mut other) = first_datagram(&connector, [0x2a; 8]);
+    let (other_first, mut other) = first_datagram(&connector, &[0x2a; 8]);
     let Received::Answer(range) =
         validating.receive(&mut other_first.clone(), address, time_now, &mut output)
     else {
@@ -256,6 +258,8 @@ fn main() {
     let parameters = TransportParameters::default();
 
     let mut flood = first.clone();
+    // A client's identifier of the configuration's codepoint, 1, as long as its identifiers, which a load balancer could decode.
+    let (mut decodable, _) = first_datagram(&connector, &[1 << 5 | 0x0b; 12]);
     let (mut system, system_time) =
         endpoint_with(&acceptor, AddressValidation::Always, SystemRandom);
     let mut small = small;
@@ -265,6 +269,7 @@ fn main() {
         "flood",
         "direct-flood",
         "flood-system",
+        "flood-decodable",
         "invalid-token",
         "direct-invalid-token",
         "invalid-token-limited",
@@ -315,6 +320,10 @@ fn main() {
                     )
                     .unwrap();
                 black_box(retry);
+            }),
+            "flood-decodable" => time(iterations, |_| {
+                let received = validating.receive(&mut decodable, address, time_now, &mut output);
+                assert!(matches!(received, Received::Answer(_)));
             }),
             "flood-system" => time(iterations, |_| {
                 let received = system.receive(&mut flood, address, system_time, &mut output);

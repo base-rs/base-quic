@@ -7,7 +7,7 @@
 //! - a packet of version 1 or 2 is dropped unless it is a parseable Initial packet in a datagram of at least 1200 bytes;
 //! - one whose token is marked as a Retry token, but is not one of the endpoint's, unaltered, from the address and of the version it was issued for, to its Retry's identifier, within its lifetime, is answered with a close if it opens, and otherwise dropped;
 //! - one with such a valid token is accepted, with an identifier from the generator, once it issues them, if it opens and leaves the connection more to do than drain;
-//! - one with no token, or one not marked, to an identifier of at least 8 bytes, is answered by a server that validates addresses with a Retry, from an unroutable identifier of 12 bytes that is not the client's and no other Retry's, and otherwise accepted as above; it is dropped otherwise;
+//! - one with no token, or one not marked, to an identifier of at least 8 bytes, is answered by a server that validates addresses with a Retry, from an identifier that is not the client's and no other Retry's: one from the generator, once it issues them, if the client's has the configuration's codepoint and is long enough to decode, and otherwise an unroutable one of 12 bytes; it is otherwise accepted as above, and dropped otherwise;
 //! - past the limit a second on closes, one that would be answered with a close, or found not to open, is dropped.
 
 #![no_main]
@@ -109,6 +109,12 @@ const RETRY_FORMAT: u8 = 0x52;
 const TOKEN_SIZES: std::ops::RangeInclusive<usize> = 33..=53;
 
 /// Whether the endpoint takes `token` for one of its Retry tokens, whether or not it is valid.
+/// Whether a load balancer could route `destination` by decoding it under the endpoint's configuration, codepoint 1, so that a Retry to it takes an identifier from the generator.
+fn decodes(destination: &[u8]) -> bool {
+    destination.first().is_some_and(|first| first >> 5 == 1)
+        && destination.len() > IDENTIFIER_SIZE - 1
+}
+
 fn is_marked(token: &[u8]) -> bool {
     token
         .first()
@@ -302,7 +308,11 @@ impl Harness {
                     verify(&Provider, header.version(), received.destination(), &packet).unwrap()
                 );
                 let source = header.source();
-                assert!(source.len() == 12 && source[0] == 0b111 << 5 | 11);
+                if decodes(received.destination()) {
+                    assert!(source.len() == IDENTIFIER_SIZE && source[0] >> 5 == 1);
+                } else {
+                    assert!(source.len() == 12 && source[0] == 0b111 << 5 | 11);
+                }
                 assert_ne!(source, received.destination());
                 assert!(
                     self.issued
@@ -497,7 +507,11 @@ impl Harness {
         } else if destination.len() < 8 {
             Expected::Dropped
         } else if self.validation == AddressValidation::Always {
-            Expected::Retry
+            if decodes(&destination) && !issues {
+                Expected::Dropped
+            } else {
+                Expected::Retry
+            }
         } else if !issues {
             Expected::Dropped
         } else {
