@@ -295,6 +295,17 @@ fn an_ack_written_but_not_sent_leaves_the_acknowledgment_due() {
 }
 
 #[test]
+fn clearing_what_is_due_leaves_nothing_due() {
+    let mut packets = received([0, 2, 4]);
+    assert_eq!(packets.ack_deadline(DELAY), Some(TIME));
+    packets.clear_due();
+    assert!(!packets.has_unacknowledged());
+    assert_eq!(packets.ack_deadline(DELAY), None);
+    // The packets stay recorded.
+    assert!(packets.is_duplicate(number(2)));
+}
+
+#[test]
 fn an_ack_that_leaves_out_a_range_waiting_leaves_the_acknowledgment_due() {
     let mut packets = received([0, 1, 2, 5, 6, 7]);
     ack(&mut packets, TIME);

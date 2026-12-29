@@ -238,6 +238,13 @@ impl ReceivedPackets {
         }
     }
 
+    /// Clears the acknowledgment due, as sending a frame that lists every range does. The connection calls this instead of [`on_ack_sent`](Self::on_ack_sent) for a frame that had the most room any frame in this space can have, so that another would only repeat it; the sender of a packet it left out retransmits what that packet carried.
+    pub fn clear_due(&mut self) {
+        self.unacknowledged = None;
+        self.ack_eliciting_since = None;
+        self.immediate = false;
+    }
+
     /// The index of the lowest range whose end reaches `packet_number` or the number before it, `length` if none does.
     #[inline]
     fn position(&self, packet_number: u64) -> usize {

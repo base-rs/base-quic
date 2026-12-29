@@ -5,10 +5,11 @@ use super::*;
 use crate::retry::RetryTokens;
 use crate::support;
 use crate::tls::QuicConnection;
+use crate::transport_parameters::PreferredAddress;
 use crate::wire::SystemRandom;
 use base_endpoint::tls::{Acceptor, Connector, TlsSession};
 use faulty::Faulty;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 mod faulty;
 mod quinn;
@@ -630,6 +631,8 @@ fn frames_without_streams_or_identifiers_are_taken_in_stride() {
     assert_eq!(server.path_response, Some([7; PATH_DATA_SIZE]));
     let mut datagrams = flush(&mut server, time);
     assert_eq!(datagrams.len(), 1);
+    // In a datagram padded to 1200 bytes (§8.2.2).
+    assert_eq!(datagrams[0].len(), DATAGRAM_SIZE);
     assert_eq!(server.path_response, None);
     client.receive(&mut datagrams[0], time);
     assert_eq!(client.error(), None);
@@ -742,17 +745,28 @@ fn constructors_refuse_what_the_connection_cannot_carry() {
         initial_max_streams_bidi: 1,
         ..parameters
     };
-    assert_eq!(
-        refused(Connection::accept(
-            &acceptor,
-            &long_header(&first),
-            &streams,
-            id(SERVER_ID),
-            None,
-            TIME
-        )),
-        io::ErrorKind::InvalidInput
-    );
+    let preferred = TransportParameters {
+        preferred_address: Some(PreferredAddress {
+            ipv4: Some(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 443)),
+            ipv6: None,
+            connection_id: id(9),
+            stateless_reset_token: [0; 16],
+        }),
+        ..parameters
+    };
+    for parameters in [streams, preferred] {
+        assert_eq!(
+            refused(Connection::accept(
+                &acceptor,
+                &long_header(&first),
+                &parameters,
+                id(SERVER_ID),
+                None,
+                TIME
+            )),
+            io::ErrorKind::InvalidInput
+        );
+    }
     assert_eq!(
         refused(accept(
             &long_header(&first),
@@ -1241,20 +1255,39 @@ fn a_client_frees_its_initial_handshake_data_with_its_first_handshake_packet() {
 
 #[test]
 fn a_ping_waits_for_a_1rtt_packet() {
-    let (connector, _) = providers();
-    let mut client = Connection::connect(
-        &connector,
-        "localhost",
-        Version::V1,
-        &TransportParameters::default(),
-        id(1),
-        id(ORIGINAL_DESTINATION),
-        TIME,
-    )
-    .unwrap();
+    let (connector, acceptor) = providers();
+    let defaults = TransportParameters::default();
+    let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
     client.ping();
-    assert!(!flush(&mut client, TIME).is_empty());
-    assert!(client.ping_pending);
+    for mut datagram in flush(&mut server, TIME) {
+        client.receive(&mut datagram, TIME);
+    }
+    // Its Initial and Handshake packets leave it waiting; the first 1-RTT packet carries it.
+    assert!(!client.crypto.has_keys(Level::OneRtt) || client.ping_pending);
+    exchange(&mut client, &mut server, TIME);
+    assert!(!client.ping_pending);
+}
+
+#[test]
+fn an_ack_alone_in_a_whole_datagram_leaves_nothing_due_though_it_lists_too_few_ranges() {
+    let (connector, acceptor) = providers();
+    let defaults = TransportParameters::default();
+    let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
+    for mut datagram in flush(&mut server, TIME) {
+        client.receive(&mut datagram, TIME);
+    }
+    // A server Initial packet lost makes two ranges, and a token as long as a Retry may carry leaves room for one.
+    server.spaces[0].next += 1;
+    client.receive(&mut sealed(&mut server, Level::Initial, &[0x01], 0), TIME);
+    client.token = vec![0xaa; 1150];
+    let mut sent = 0;
+    let mut output = [0; DATAGRAM_SIZE];
+    while client.send(&mut output, TIME).is_some() {
+        sent += 1;
+        assert!(sent < 10, "send never returns None");
+    }
+    assert!(!client.spaces[0].received.has_unacknowledged());
+    assert!(client.deadline().is_none_or(|deadline| deadline > TIME));
 }
 
 #[test]

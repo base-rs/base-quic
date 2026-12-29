@@ -3,7 +3,7 @@
 
 //! A QUIC connection over datagrams, without I/O: its handshake ([RFC 9000 §7](https://www.rfc-editor.org/rfc/rfc9000.html#section-7), [RFC 9001](https://www.rfc-editor.org/rfc/rfc9001.html)), the packets that carry it, and how it closes ([§10](https://www.rfc-editor.org/rfc/rfc9000.html#section-10)).
 //!
-//! A client starts a [`Connection`] with [`connect`](Connection::connect), and a server with [`accept`](Connection::accept) on a client's first Initial packet. The caller passes each datagram the connection receives to [`receive`](Connection::receive), except that a client passes one that starts with a Retry packet to [`receive_retry`](Connection::receive_retry). After each, and at each [`deadline`](Connection::deadline) once it has called [`on_deadline`](Connection::on_deadline), it calls [`send`](Connection::send) until it returns `None`, and sends each datagram it writes. Time is the caller's monotonic clock, as a [`Duration`] since an epoch of its choosing.
+//! A client starts a [`Connection`] with [`connect`](Connection::connect), and a server with [`accept`](Connection::accept) on a client's first Initial packet. The caller passes each datagram the connection receives to [`receive`](Connection::receive), except that a client passes one that starts with a Retry packet to [`receive_retry`](Connection::receive_retry). After each, after [`close`](Connection::close) and [`ping`](Connection::ping), and at each [`deadline`](Connection::deadline) once it has called [`on_deadline`](Connection::on_deadline), it calls [`send`](Connection::send) until it returns `None`, and sends each datagram it writes. Time is the caller's monotonic clock, as a [`Duration`] since an epoch of its choosing.
 //!
 //! # Packets
 //!
@@ -273,7 +273,7 @@ impl<S: QuicSession> Connection<S> {
     ///
     /// # Errors
     ///
-    /// `InvalidInput` if `initial` is not of version 1 or 2, its identifiers are longer than 20 bytes, the original destination identifier is shorter than 8 bytes, or `parameters` advertise streams or DATAGRAM frames, which the connection does not yet carry, or do not encode; the acceptor's error if it fails.
+    /// `InvalidInput` if `initial` is not of version 1 or 2, its identifiers are longer than 20 bytes, the original destination identifier is shorter than 8 bytes, or `parameters` advertise streams, DATAGRAM frames or a preferred address, which the connection does not yet carry, or do not encode; the acceptor's error if it fails.
     pub fn accept<A: QuicAccept<Session = S>>(
         acceptor: &A,
         initial: &LongHeader<'_>,
@@ -397,7 +397,7 @@ impl<S: QuicSession> Connection<S> {
         &self.local_id
     }
 
-    /// Closes the connection as the application, with `error_code` and `reason`, unless it is already closing, draining or closed. Before the handshake is confirmed, the peer may lack 1-RTT keys, so Initial and Handshake packets carry it as a transport close with `APPLICATION_ERROR`, without the reason ([RFC 9000 §10.2.3](https://www.rfc-editor.org/rfc/rfc9000.html#section-10.2.3)).
+    /// Closes the connection as the application, with `error_code` and `reason`, unless it is already closing, draining or closed. Before the handshake is confirmed, the peer may lack 1-RTT keys, so Initial and Handshake packets carry it as a transport close with `APPLICATION_ERROR`, without the reason ([RFC 9000 §10.2.3](https://www.rfc-editor.org/rfc/rfc9000.html#section-10.2.3)). The CONNECTION_CLOSE frames go out when the caller next calls [`send`](Self::send), as it does after this.
     pub fn close(&mut self, error_code: VarInt, reason: &[u8], time: Duration) {
         if matches!(self.phase, Phase::Open) {
             self.close_locally(
@@ -411,7 +411,7 @@ impl<S: QuicSession> Connection<S> {
         }
     }
 
-    /// Sends a PING frame in the next 1-RTT packet, which the peer acknowledges, as an endpoint does to keep a connection open within its idle timeout ([§10.1.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-10.1.2)).
+    /// Sends a PING frame in the next 1-RTT packet, which the peer acknowledges, as an endpoint does to keep a connection open within its idle timeout ([§10.1.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-10.1.2)). It goes out when the caller next calls [`send`](Self::send) once there are 1-RTT keys, as it does after this.
     pub fn ping(&mut self) {
         self.ping_pending = true;
     }
@@ -948,9 +948,11 @@ impl<S: QuicSession> Connection<S> {
                 packets[index(level)] = Some(built);
             }
         }
-        // The last packet carries the padding a datagram with an Initial packet needs.
+        // The last packet carries the padding a datagram with an Initial packet needs, or with a PATH_RESPONSE frame unless the amplification limit forbids it (§8.2.2).
         let padded = packets[index(Level::Initial)]
-            .is_some_and(|initial| self.role == Role::Client || initial.ack_eliciting);
+            .is_some_and(|initial| self.role == Role::Client || initial.ack_eliciting)
+            || (limit == DATAGRAM_SIZE
+                && packets[index(Level::OneRtt)].is_some_and(|one_rtt| one_rtt.path_response));
         let last = packets.iter_mut().flatten().last()?;
         if padded {
             output[last.payload_end..DATAGRAM_SIZE - TAG_SIZE].fill(0);
@@ -988,7 +990,12 @@ impl<S: QuicSession> Connection<S> {
             let space = &mut self.spaces[index(built.level)];
             space.next += 1;
             if let Some(encoding) = built.ack {
-                space.received.on_ack_sent(encoding);
+                // An ACK frame alone in a whole datagram is as large as any at this level can be.
+                if built.ack_eliciting || built.start > 0 || limit < DATAGRAM_SIZE {
+                    space.received.on_ack_sent(encoding);
+                } else {
+                    space.received.clear_due();
+                }
             }
             if let Some(crypto_end) = built.crypto_end {
                 space.crypto_sent = crypto_end;
@@ -1207,13 +1214,14 @@ fn encode_parameters<'o>(
     parameters: &TransportParameters,
     output: &'o mut [u8],
 ) -> io::Result<&'o [u8]> {
-    // Streams and DATAGRAM frames are not yet carried, so none may be advertised.
+    // Streams, DATAGRAM frames and migrating to a preferred address are not yet carried, so none may be advertised.
     if parameters.initial_max_streams_bidi != 0
         || parameters.initial_max_streams_uni != 0
         || parameters.max_datagram_frame_size.is_some()
+        || parameters.preferred_address.is_some()
     {
         return Err(invalid(
-            "streams or DATAGRAM frames, which are not yet carried",
+            "streams, DATAGRAM frames or a preferred address, which are not yet carried",
         ));
     }
     let size = parameters
