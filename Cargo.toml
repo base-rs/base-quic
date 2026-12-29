@@ -36,6 +36,10 @@ name = "ack"
 harness = false
 
 [[bench]]
+name = "connection"
+harness = false
+
+[[bench]]
 name = "crypto"
 harness = false
 

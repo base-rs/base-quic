@@ -186,12 +186,6 @@ impl ReceivedPackets {
         })
     }
 
-    /// The count of ranges kept, which an ACK frame listing them all carries.
-    #[inline]
-    pub fn range_count(&self) -> usize {
-        self.length
-    }
-
     /// Whether a packet was recorded since the last ACK frame was sent, ack-eliciting or not, so that a connection sending a packet in this space anyway may add an ACK frame to it (§13.2). It is never a reason to send a packet: an endpoint must not send a packet that is not ack-eliciting in response to one that is not ([§13.2.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2.1)), and only [`ack_deadline`](Self::ack_deadline) makes an ACK frame due.
     #[inline]
     pub fn has_unacknowledged(&self) -> bool {

@@ -172,6 +172,7 @@ struct Built {
     ack: Option<AckEncoding>,
     crypto_end: Option<usize>,
     handshake_done: bool,
+    ping: bool,
     path_response: bool,
     ack_eliciting: bool,
 }
@@ -204,6 +205,7 @@ pub struct Connection<S: QuicSession> {
     address_validated: bool,
     /// Frames waiting for a 1-RTT packet.
     handshake_done_pending: bool,
+    ping_pending: bool,
     path_response: Option<[u8; PATH_DATA_SIZE]>,
     /// When the idle timeout started, and whether sending an ack-eliciting packet restarts it, as the first since a packet was processed does.
     idle_start: Duration,
@@ -350,6 +352,7 @@ impl<S: QuicSession> Connection<S> {
             sent_size: 0,
             address_validated: role == Role::Client,
             handshake_done_pending: false,
+            ping_pending: false,
             path_response: None,
             idle_start: time,
             idle_restart_on_send: true,
@@ -406,6 +409,11 @@ impl<S: QuicSession> Connection<S> {
                 time,
             );
         }
+    }
+
+    /// Sends a PING frame in the next 1-RTT packet, which the peer acknowledges, as an endpoint does to keep a connection open within its idle timeout ([§10.1.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-10.1.2)).
+    pub fn ping(&mut self) {
+        self.ping_pending = true;
     }
 
     /// Takes a datagram from the peer, opening its packets in place.
@@ -527,11 +535,9 @@ impl<S: QuicSession> Connection<S> {
             || (self.role == Role::Server
                 && level == Level::Initial
                 && destination == &*self.initial_destination);
-        // A client takes the server's identifier from its first Initial packet, and then drops packets from any other (§7.2); a server, from the client's first.
-        let from_peer = match self.role {
-            Role::Client if !self.server_heard => level == Level::Initial,
-            _ => source == self.remote_id,
-        };
+        // A client takes the server's identifier from the first packet it processes, an Initial packet since none other opens before it, and then drops packets from any other (§7.2); a server, from the client's first.
+        let from_peer =
+            (self.role == Role::Client && !self.server_heard) || source == self.remote_id;
         let drop = !to_this
             || !from_peer
             || !(parsed.has_fixed_bit() || self.local_parameters.grease_quic_bit)
@@ -773,12 +779,10 @@ impl<S: QuicSession> Connection<S> {
         Ok(())
     }
 
-    /// Frees the handshake data of levels whose keys are discarded.
+    /// Frees the handshake data of levels whose keys are discarded; a level has none before its keys arrive.
     fn release_discarded(&mut self) {
         for level in [Level::Initial, Level::Handshake] {
-            let discarded = !self.crypto.has_keys(level)
-                && (level == Level::Initial || self.crypto.is_confirmed());
-            if discarded {
+            if !self.crypto.has_keys(level) {
                 self.spaces[index(level)].crypto = Vec::new();
             }
         }
@@ -985,6 +989,7 @@ impl<S: QuicSession> Connection<S> {
                 space.crypto_sent = crypto_end;
             }
             self.handshake_done_pending &= !built.handshake_done;
+            self.ping_pending &= !built.ping;
             if built.path_response {
                 self.path_response = None;
             }
@@ -1024,7 +1029,8 @@ impl<S: QuicSession> Connection<S> {
         let one_rtt = !closing && level == Level::OneRtt;
         let handshake_done = one_rtt && self.handshake_done_pending;
         let path_response = one_rtt && self.path_response.is_some();
-        let eliciting = crypto_pending || handshake_done || path_response;
+        let ping = one_rtt && self.ping_pending;
+        let eliciting = crypto_pending || handshake_done || path_response || ping;
         if !(closing || ack_due || eliciting) {
             return None;
         }
@@ -1078,6 +1084,7 @@ impl<S: QuicSession> Connection<S> {
             ack: None,
             crypto_end: None,
             handshake_done: false,
+            ping: false,
             path_response: false,
             ack_eliciting: false,
         };
@@ -1095,10 +1102,7 @@ impl<S: QuicSession> Connection<S> {
                 space
                     .received
                     .encode_ack(&mut output[at..payload_limit], time, exponent);
-            // An ACK frame alone in a packet lists every range, so that it leaves nothing due to send again.
-            if let Some(encoding) = encoding.filter(|encoding| {
-                eliciting || encoding.range_count == space.received.range_count()
-            }) {
+            if let Some(encoding) = encoding {
                 at += encoding.size;
                 built.ack = Some(encoding);
             } else if !eliciting {
@@ -1137,6 +1141,15 @@ impl<S: QuicSession> Connection<S> {
             built.path_response = true;
             built.ack_eliciting = true;
         }
+        // Any other ack-eliciting frame does what a PING frame does.
+        if ping
+            && !built.ack_eliciting
+            && let Some(size) = Frame::Ping.encode(&mut output[at..payload_limit])
+        {
+            at += size;
+            built.ack_eliciting = true;
+        }
+        built.ping = ping && built.ack_eliciting;
         if at == payload_start {
             return None;
         }

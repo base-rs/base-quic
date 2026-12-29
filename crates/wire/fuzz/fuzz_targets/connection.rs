@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! A server's connection takes what the fuzzer sends it, after the handshake if the first byte asks: raw datagrams, and packets of every level that the harness seals with the keys the server opens, so that their frames reach it, around the passing of time, its own sending and closing. The server's session is scripted: it moves to Handshake keys and 1-RTT keys on the client's first Initial handshake data, and completes on its first Handshake data. It checks that the server never writes a datagram larger than 1200 bytes, sends nothing once closed, and sends at most three times what it received before any Handshake packet could have validated the client's address.
+//! A server's connection takes what the fuzzer sends it, after the handshake if the first byte asks: raw datagrams, and packets of every level that the harness seals with the keys the server opens, so that their frames reach it, around the passing of time, its own sending, pinging and closing. The server's session is scripted: it moves to Handshake keys and 1-RTT keys on the client's first Initial handshake data, and completes on its first Handshake data. It checks that the server never writes a datagram larger than 1200 bytes, sends nothing once closed, and sends at most three times what it received before any Handshake packet could have validated the client's address.
 
 #![no_main]
 
@@ -317,7 +317,7 @@ fn run(data: &[u8]) -> Option<()> {
                 let reason = input.bytes()?;
                 server.close(VarInt::from_u32(u32::from(op >> 3)), reason, time);
             }
-            _ => {}
+            _ => server.ping(),
         }
         let closed = server.state() == State::Closed;
         while let Some(size) = server.send(&mut output, time) {
