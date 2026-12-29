@@ -1223,6 +1223,23 @@ fn an_ack_may_acknowledge_only_packets_sent() {
 }
 
 #[test]
+fn a_client_frees_its_initial_handshake_data_with_its_first_handshake_packet() {
+    let (connector, acceptor) = providers();
+    let defaults = TransportParameters::default();
+    let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
+    for mut datagram in flush(&mut server, TIME) {
+        client.receive(&mut datagram, TIME);
+    }
+    assert!(client.spaces[0].crypto.capacity() > 0);
+    let sent = flush(&mut client, TIME);
+    assert!(!sent.is_empty());
+    // Its handshake is not yet confirmed, which would free it too.
+    assert!(!client.is_handshake_confirmed());
+    assert!(!client.crypto.has_keys(Level::Initial));
+    assert_eq!(client.spaces[0].crypto.capacity(), 0);
+}
+
+#[test]
 fn a_ping_waits_for_a_1rtt_packet() {
     let (connector, _) = providers();
     let mut client = Connection::connect(
