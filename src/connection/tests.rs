@@ -1359,6 +1359,20 @@ fn an_ack_with_less_room_than_a_whole_datagram_leaves_what_it_left_out_due() {
     assert_eq!(server.spaces[1].largest_acknowledged, None);
     server.receive(&mut output[..size], TIME);
     assert!(server.spaces[1].largest_acknowledged.is_some());
+    // With no room left for the Handshake packet at all, its acknowledgment waits for the next datagram.
+    let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
+    for mut datagram in flush(&mut server, TIME) {
+        client.receive(&mut datagram, TIME);
+    }
+    client.token = vec![0xaa; 1120];
+    client.send(&mut output, TIME).unwrap();
+    assert_eq!(client.spaces[1].next, 0);
+    assert!(client.spaces[1].received.has_unacknowledged());
+    // A server whose allowance fits no packet keeps its acknowledgment due until it may send.
+    let (_, mut server) = start(&connector, &acceptor, &defaults, &defaults);
+    server.sent_size = 3 * server.received_size - 10;
+    assert!(server.send(&mut output, TIME).is_none());
+    assert!(server.spaces[0].received.has_unacknowledged());
     // Under the amplification limit: a server's Initial packet.
     let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
     for _ in 0..12 {
