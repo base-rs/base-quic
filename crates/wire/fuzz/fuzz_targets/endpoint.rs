@@ -4,10 +4,10 @@
 //! A server's endpoint, validating addresses or not as the first byte says, takes what the fuzzer sends it from three addresses as time passes: raw datagrams, short headers to identifiers it routes, and Initial packets of any version that the harness seals with the toy provider's keys, to identifiers it routes, to a Retry's, or to new ones, with no token, a token from one of its Retries, that token altered, or the fuzzer's bytes, and perhaps a tag that fails or a Length that does not parse; and the fuzzer removes connections, again or not. A model of its routes checks every outcome: a datagram whose destination identifier the model routes goes to that connection; any other is dropped, accepted as a new connection, or answered. An answer is never larger than the datagram, is sent only for datagrams of at least 1200 bytes, and is Version Negotiation listing both versions for an unsupported version, a Retry that verifies, for a server that validates addresses, or a close with INVALID_TOKEN that opens under the client's Initial keys, for a packet with a token. Every datagram the harness builds has one outcome it expects, which it requires:
 //!
 //! - an unrouted short header is dropped, and a long header of an unsupported version is answered with Version Negotiation in a datagram of at least 1200 bytes, and otherwise dropped;
-//! - a packet of version 1 or 2 is dropped unless it is a parseable Initial packet in a datagram of at least 1200 bytes;
+//! - a packet of version 1 or 2 is dropped unless it is a parseable Initial packet in a datagram of at least 1200 bytes, to an identifier of at least 8 bytes, whatever its token;
 //! - one whose token is marked as a Retry token, but is not one of the endpoint's, unaltered, from the address and of the version it was issued for, to its Retry's identifier, within its lifetime, is answered with a close if it opens, and otherwise dropped;
 //! - one with such a valid token is accepted, with an identifier from the generator, once it issues them, if it opens and leaves the connection more to do than drain;
-//! - one with no token, or one not marked, to an identifier of at least 8 bytes, is answered by a server that validates addresses with a Retry, from an identifier that is not the client's and no other Retry's: one from the generator, once it issues them, if the client's has the configuration's codepoint and is long enough to decode, and otherwise an unroutable one of 12 bytes; it is otherwise accepted as above, and dropped otherwise;
+//! - one with no token, or one not marked, is answered by a server that validates addresses with a Retry, from an identifier that is not the client's and no other Retry's: one from the generator, once it issues them, if the client's has the configuration's codepoint and is long enough to decode, and otherwise an unroutable one of 12 bytes; it is otherwise accepted as above, and dropped otherwise;
 //! - past the limit a second on closes, one that would be answered with a close, or found not to open, is dropped.
 
 #![no_main]
@@ -491,6 +491,7 @@ impl Harness {
         let expected = if packet_type != LongPacketType::Initial
             || datagram.len() < DATAGRAM_SIZE
             || !parses
+            || destination.len() < 8
         {
             Expected::Dropped
         } else if let Some(original_destination) = valid {
@@ -505,8 +506,6 @@ impl Harness {
             } else {
                 Expected::Dropped
             }
-        } else if destination.len() < 8 {
-            Expected::Dropped
         } else if self.validation == AddressValidation::Always {
             if decodes(&destination) && !issues {
                 Expected::Dropped

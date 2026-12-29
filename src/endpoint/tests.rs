@@ -589,6 +589,16 @@ fn closes_for_refused_tokens_up_to_a_limit_a_second() {
     };
     assert_eq!(INVALID_TOKEN_CLOSE_LIMIT, 1000);
     host.endpoint.set_invalid_token_close_limit(3);
+    // An identifier shorter than any a client or this endpoint chooses is dropped before its token is read, so it spends none of the limit.
+    let token = LongPacket::parse(long_header(&second))
+        .unwrap()
+        .token()
+        .to_vec();
+    let short = crafted(LongPacketType::Initial, &[3; 7], &token, DATAGRAM_SIZE);
+    assert_eq!(
+        host.receive(&short, elsewhere, at(Duration::ZERO)),
+        Outcome::Dropped
+    );
     closes(&mut host, at(Duration::ZERO), 3);
     closes(&mut host, at(Duration::from_millis(999)), 0);
     let before = Timestamp {

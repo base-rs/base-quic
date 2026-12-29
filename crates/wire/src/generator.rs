@@ -49,7 +49,7 @@ const BATCH_LENGTH: usize = 8;
 ///
 /// [`EPOCH`](Self::EPOCH), the tick's width, the mask and the layout of the nonce are a contract between versions of this crate issuing under one server identifier and key, since an upgrade is a restart: a change to any of them needs a new key.
 ///
-/// Clear-text configurations, whose nonces must show no observable relationship and so cannot carry a tick ([§5.4](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-5.4)), and nonces of 4 to 7 bytes, too small for a tick and a useful count, have no tick. Their instances share only the independence of their random permutation keys: two instances issuing `n₁` and `n₂` identifiers repeat about `n₁ n₂ / 2^b` nonces, with `b` at least `8 × min(nonce size, 8) − 1`, more where nonce bytes beyond eight are random, which for a 4-byte nonce is about 470 for a million identifiers each. Each instance of an endpoint under such a configuration therefore needs its own server identifier, or a new configuration, before it issues.
+/// Clear-text configurations, whose nonces must show no observable relationship and so cannot carry a tick ([§5.4](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-5.4)), and nonces of 6 or 7 bytes, too small for a tick and a useful count, have no tick. Their instances share only the independence of their random permutation keys: two instances issuing `n₁` and `n₂` identifiers repeat about `n₁ n₂ / 2^b` nonces, with `b` at least `8 × min(nonce size, 8) − 1`, more where nonce bytes beyond eight are random, which for a 6-byte nonce is about 0.007 for a million identifiers each, one repeat in about 140 such pairs of instances. Each instance of an endpoint under such a configuration therefore needs its own server identifier, or a new configuration, before it issues.
 ///
 /// In every case the random source passed to [`new`](Self::new) and [`issue`](Self::issue) must be unpredictable and differ for every instance; a seeded source, as in a simulation, repeats every nonce when its seed and the clock repeat.
 ///
@@ -258,7 +258,7 @@ pub enum GeneratorError {
     ServerIdSize,
     /// The configuration's nonces are shorter than 6 bytes.
     ///
-    /// Nonces that short carry no tick, so they run out after `2^(8 × size − 1)` identifiers, after which the generator issues none, and anyone can make a server issue them by sending Initial packets from spoofed addresses: 4-byte nonces would run out in about half an hour at a million packets a second, and 5-byte ones in about six days. QUIC-LB allows them ([§5.4](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-5.4)), and a [`ConnectionIdCodec`] still decodes them, for routing to servers that issue them.
+    /// Nonces that short carry no tick, so they run out after `2^(8 × size − 1)` identifiers, after which the generator issues none, and anyone can make a server issue them by sending Initial packets from spoofed addresses: 4-byte nonces would run out in about half an hour at a million packets a second, and 5-byte ones in about six days, where 6-byte ones last about four and a half years. QUIC-LB allows them ([§5.4](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-5.4)), and a [`ConnectionIdCodec`] still decodes them, for routing to servers that issue them.
     NonceSize,
     /// The wall clock is before [`ConnectionIdGenerator::EPOCH`], so its ticks could repeat an earlier instance's.
     Clock,

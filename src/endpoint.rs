@@ -266,6 +266,10 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
         }
         let destination = ConnectionId::new(header.destination())
             .expect("LongPacket::parse refuses identifiers longer than 20 bytes");
+        // An identifier the client chose must be at least 8 bytes (§7.2), and so are this endpoint's Retries': 12 bytes, or the generator's, whose nonces are at least 6. So a shorter one is dropped before its token costs anything.
+        if destination.len() < ORIGINAL_DESTINATION_SIZE_LOWER_LIMIT {
+            return Received::Dropped;
+        }
         let token = packet.token();
         let original_destination = if token.is_empty() {
             None
@@ -295,10 +299,6 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
                 }
             }
         };
-        // An identifier the client chose must be at least 8 bytes (§7.2), and so are this endpoint's Retries': 12 bytes, or the generator's, whose nonces are at least 6.
-        if destination.len() < ORIGINAL_DESTINATION_SIZE_LOWER_LIMIT {
-            return Received::Dropped;
-        }
         if original_destination.is_none() && self.validation == AddressValidation::Always {
             // One from the generator equals the client's destination only by a chance no one can aim for, and `retry` then refuses it (§17.2.5.1), so it is dropped.
             let source = if self.decodes(&destination) {
