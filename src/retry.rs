@@ -12,7 +12,7 @@
 //! A token is sealed with an AEAD key that only the server holds: the payload key of the provider's Initial keys for a random secret of [`SECRET_SIZE`] bytes, given in place of a connection identifier. Initial keys come from HKDF over that input, so a secret one yields a secret key, and the provider's AEAD protects tokens without another interface. The token holds, in order:
 //!
 //! - a byte that marks it as a Retry token, in its seven high bits, and names the key that sealed it, in its low bit;
-//! - the 64-bit count of tokens the key sealed before it, which is the AEAD's nonce;
+//! - the 64-bit count of nonces the key spent before it, which is the AEAD's nonce;
 //! - sealed: the time it was issued, in milliseconds, and the client's original destination identifier;
 //! - the AEAD's tag.
 //!
@@ -24,7 +24,7 @@
 //!
 //! An AEAD authenticates the associated data and the ciphertext as whole strings, their sizes included; AES-GCM does so through its final block, which holds both sizes. The associated data is a fixed 22 bytes followed by the server's identifier, so its size fixes where that identifier ends; the ciphertext is a fixed 8 bytes followed by the original destination identifier, so the token's size fixes that one. Truncating, extending or moving bytes between the two is a forgery. The associated data is rebuilt from the Initial header the server parsed, never read from the token.
 //!
-//! The prefix needs no authentication of its own. The nonce becomes the AEAD's as the IV exclusive-or'd with the count, over all 64 bits for the default provider, so a changed nonce is a forgery under the same key; a provider that used only the 62 bits of a packet number ([RFC 9001 §5.3](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.3)) would leave the top two malleable, which changes nothing the token holds and makes no two counts alike, since every count stays below the key's confidentiality limit, and no server issues 2⁶² tokens. The generation bit only chooses between two keys from independent secrets, so a token presented under the other one is a forgery too, even two rotations later, when the bit names a newer key; only a random source that repeated a secret would make the bit malleable. The high bits are refused before any key is used.
+//! The prefix needs no authentication of its own. The nonce becomes the AEAD's as the IV exclusive-or'd with the count, over all 64 bits for the default provider, so a changed nonce is a forgery under the same key; a provider that used only the 62 bits of a packet number ([RFC 9001 §5.3](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.3)) would leave the top two malleable, which changes nothing the token holds, and no two issued counts alias, since every count stays below the key's confidentiality limit, and no server issues 2⁶² tokens. The generation bit only chooses between two keys from independent secrets, so a token presented under the other one is a forgery too, even two rotations later, when the bit names a newer key; only a random source that repeated a secret would make the bit malleable. The high bits are refused before any key is used.
 
 use crate::protection::{TAG_SIZE, tls_version};
 use crate::tls::{PacketKey, QuicAccept, QuicConnect, QuicSession, Version as TlsVersion};
@@ -125,7 +125,7 @@ pub struct RetryTokens<A: QuicAccept> {
     previous: Option<TokenKey<A>>,
     /// The low bit of the format byte of the current key's tokens.
     generation: u8,
-    /// The tokens the current key has sealed, the nonce of the next, and how many it may seal.
+    /// The nonces the current key has spent, which is the next one, and how many it may spend.
     count: u64,
     count_limit: u64,
     /// How long after it is issued a token is accepted, in milliseconds, the unit of its issue time.
