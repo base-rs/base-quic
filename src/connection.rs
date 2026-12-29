@@ -212,9 +212,6 @@ pub struct Connection<S: QuicSession> {
     previous_keys_until: Option<Duration>,
     /// Whether a CONNECTION_CLOSE is waiting to be sent.
     close_pending: bool,
-    /// Frames a test adds to the next packet at a level.
-    #[cfg(test)]
-    injected: Option<(Level, Vec<u8>)>,
 }
 
 impl<S: QuicSession> Connection<S> {
@@ -262,9 +259,9 @@ impl<S: QuicSession> Connection<S> {
             original_destination,
             time,
         );
-        connection
-            .write_handshake()
-            .map_err(|_| invalid("a session that fails before reading"))?;
+        connection.write_handshake().expect(
+            "nothing has been received, so no handshake data waits at a level the session leaves",
+        );
         Ok(connection)
     }
 
@@ -358,8 +355,6 @@ impl<S: QuicSession> Connection<S> {
             idle_restart_on_send: true,
             previous_keys_until: None,
             close_pending: false,
-            #[cfg(test)]
-            injected: None,
         }
     }
 
@@ -471,9 +466,8 @@ impl<S: QuicSession> Connection<S> {
         let Ok(packet) = LongPacket::parse(header) else {
             return Ok(false);
         };
-        let Some(source) = ConnectionId::new(header.source()) else {
-            return Ok(false);
-        };
+        let source = ConnectionId::new(header.source())
+            .expect("LongPacket::parse refuses identifiers longer than 20 bytes");
         if packet.packet_type() != LongPacketType::Retry
             || !retry::verify(connector, self.version, &self.original_destination, &packet)?
         {
@@ -526,7 +520,8 @@ impl<S: QuicSession> Connection<S> {
                 });
             }
         };
-        let source = ConnectionId::new(header.source());
+        let source = ConnectionId::new(header.source())
+            .expect("LongPacket::parse refuses identifiers longer than 20 bytes");
         let destination = header.destination();
         let to_this = destination == &*self.local_id
             || (self.role == Role::Server
@@ -535,11 +530,10 @@ impl<S: QuicSession> Connection<S> {
         // A client takes the server's identifier from its first Initial packet, and then drops packets from any other (§7.2); a server, from the client's first.
         let from_peer = match self.role {
             Role::Client if !self.server_heard => level == Level::Initial,
-            _ => source.is_some_and(|source| source == self.remote_id),
+            _ => source == self.remote_id,
         };
         let drop = !to_this
             || !from_peer
-            || source.is_none()
             || !(parsed.has_fixed_bit() || self.local_parameters.grease_quic_bit)
             // A server's Initial packets carry no token (§17.2.2), and a client pads each datagram carrying one (§14.1).
             || (level == Level::Initial
@@ -551,7 +545,7 @@ impl<S: QuicSession> Connection<S> {
             level,
             packet_number_offset: parsed.packet_number_offset(),
             size,
-            source,
+            source: Some(source),
             drop,
         })
     }
@@ -1030,11 +1024,7 @@ impl<S: QuicSession> Connection<S> {
         let one_rtt = !closing && level == Level::OneRtt;
         let handshake_done = one_rtt && self.handshake_done_pending;
         let path_response = one_rtt && self.path_response.is_some();
-        #[cfg(test)]
-        let injected = !closing && matches!(&self.injected, Some((at, _)) if *at == level);
-        #[cfg(not(test))]
-        let injected = false;
-        let eliciting = crypto_pending || handshake_done || path_response || injected;
+        let eliciting = crypto_pending || handshake_done || path_response;
         if !(closing || ack_due || eliciting) {
             return None;
         }
@@ -1048,7 +1038,7 @@ impl<S: QuicSession> Connection<S> {
                 packet_number_size,
                 fixed_bit: true,
             };
-            (None, fields.encode(output.get_mut(start..limit)?)?)
+            (None, fields.encode(&mut output[start..limit])?)
         } else {
             let fields = LongHeaderFields {
                 version: self.version,
@@ -1067,11 +1057,16 @@ impl<S: QuicSession> Connection<S> {
                 packet_number_size,
                 fixed_bit: true,
             };
-            let layout = fields.encode(output.get_mut(start..limit)?)?;
+            let layout = fields.encode(&mut output[start..limit])?;
             (Some(layout), layout.packet_number_offset())
         };
+        // Header protection samples the 16 bytes from 4 after the packet number's start, so a packet has at least this much from there, its tag included (RFC 9001 §5.4.2). The payload then fits from after the packet number of at most 4 bytes.
+        let sampled_end = start + header_size + PROTECTED_SIZE_LOWER_LIMIT;
+        if sampled_end > limit {
+            return None;
+        }
         let payload_start = start + header_size + packet_number_size;
-        let payload_limit = limit.checked_sub(TAG_SIZE)?;
+        let payload_limit = limit - TAG_SIZE;
         let mut at = payload_start;
         let mut built = Built {
             level,
@@ -1087,7 +1082,7 @@ impl<S: QuicSession> Connection<S> {
             ack_eliciting: false,
         };
         if let Phase::Closing { close, .. } = &self.phase {
-            at += encode_close(close, level, output.get_mut(at..payload_limit)?)?;
+            at += encode_close(close, level, &mut output[at..payload_limit])?;
         }
         let space = &self.spaces[index(level)];
         if !closing && (ack_due || (eliciting && space.received.has_unacknowledged())) {
@@ -1099,7 +1094,7 @@ impl<S: QuicSession> Connection<S> {
             let encoding =
                 space
                     .received
-                    .encode_ack(output.get_mut(at..payload_limit)?, time, exponent);
+                    .encode_ack(&mut output[at..payload_limit], time, exponent);
             // An ACK frame alone in a packet lists every range, so that it leaves nothing due to send again.
             if let Some(encoding) = encoding.filter(|encoding| {
                 eliciting || encoding.range_count == space.received.range_count()
@@ -1142,23 +1137,14 @@ impl<S: QuicSession> Connection<S> {
             built.path_response = true;
             built.ack_eliciting = true;
         }
-        #[cfg(test)]
-        if injected && let Some((_, frames)) = self.injected.take() {
-            output[at..at + frames.len()].copy_from_slice(&frames);
-            at += frames.len();
-            built.ack_eliciting = true;
-        }
         if at == payload_start {
             return None;
         }
-        // Header protection samples the 16 bytes from 4 after the packet number's start.
-        let sampled_end = start + header_size + PROTECTED_SIZE_LOWER_LIMIT - TAG_SIZE;
-        if at < sampled_end {
-            output.get_mut(at..sampled_end.min(payload_limit))?.fill(0);
-            at = sampled_end;
-            if at > payload_limit {
-                return None;
-            }
+        // PADDING up to the sample's end, within `payload_limit` as checked above.
+        let sampled_payload_end = sampled_end - TAG_SIZE;
+        if at < sampled_payload_end {
+            output[at..sampled_payload_end].fill(0);
+            at = sampled_payload_end;
         }
         built.payload_end = at;
         Some(built)

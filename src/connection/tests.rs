@@ -3,15 +3,32 @@
 
 use super::*;
 use crate::retry::RetryTokens;
-use crate::support::{providers, providers_for};
+use crate::support;
 use crate::tls::QuicConnection;
 use crate::wire::SystemRandom;
-use base_endpoint::tls::{Acceptor, Connector};
+use base_endpoint::tls::{Acceptor, Connector, TlsSession};
+use faulty::Faulty;
 use std::net::{Ipv4Addr, SocketAddr};
+
+mod faulty;
+mod quinn;
 
 const TIME: Duration = Duration::from_secs(10);
 
-type Peer = Connection<QuicConnection>;
+type Peer = Connection<Faulty<QuicConnection>>;
+
+/// The default provider's client and server, which fail where a test says.
+fn faulty((connector, acceptor): (Connector, Acceptor)) -> (Faulty<Connector>, Faulty<Acceptor>) {
+    (Faulty::new(connector), Faulty::new(acceptor))
+}
+
+fn providers() -> (Faulty<Connector>, Faulty<Acceptor>) {
+    faulty(support::providers())
+}
+
+fn providers_for(names: Vec<String>) -> (Faulty<Connector>, Faulty<Acceptor>) {
+    faulty(support::providers_for(names))
+}
 
 fn id(byte: u8) -> ConnectionId {
     ConnectionId::new(&[byte; 8]).unwrap()
@@ -21,7 +38,7 @@ const CLIENT_ID: u8 = 1;
 const ORIGINAL_DESTINATION: u8 = 2;
 const SERVER_ID: u8 = 3;
 
-fn connect(connector: &Connector, parameters: &TransportParameters) -> Peer {
+fn connect(connector: &Faulty<Connector>, parameters: &TransportParameters) -> Peer {
     Connection::connect(
         connector,
         "localhost",
@@ -58,7 +75,7 @@ fn long_header(datagram: &[u8]) -> LongHeader<'_> {
 
 /// A server accepting the client's first datagrams, its ClientHello, with `parameters`, and receiving them.
 fn accept_with(
-    acceptor: &Acceptor,
+    acceptor: &Faulty<Acceptor>,
     datagrams: &mut [Vec<u8>],
     parameters: &TransportParameters,
     retry: Option<ConnectionId>,
@@ -78,14 +95,18 @@ fn accept_with(
     server
 }
 
-fn accept(acceptor: &Acceptor, datagrams: &mut [Vec<u8>], retry: Option<ConnectionId>) -> Peer {
+fn accept(
+    acceptor: &Faulty<Acceptor>,
+    datagrams: &mut [Vec<u8>],
+    retry: Option<ConnectionId>,
+) -> Peer {
     accept_with(acceptor, datagrams, &TransportParameters::default(), retry)
 }
 
 /// A client with `client` parameters and a server with `server` parameters that has received its first datagrams.
 fn start(
-    connector: &Connector,
-    acceptor: &Acceptor,
+    connector: &Faulty<Connector>,
+    acceptor: &Faulty<Acceptor>,
     client: &TransportParameters,
     server: &TransportParameters,
 ) -> (Peer, Peer) {
@@ -101,8 +122,6 @@ struct Log {
     /// The size of each datagram sent, the client's and the server's, with whether its first packet was Initial.
     client: Vec<(usize, bool)>,
     server: Vec<(usize, bool)>,
-    /// The bytes the server sent and received until it validated the client's address.
-    unvalidated: (u64, u64),
 }
 
 /// Lets `client` and `server` exchange datagrams from `time` until neither has more to send, taking deadlines due within a second, such as delayed acknowledgments; returns what passed and the time it ended.
@@ -116,10 +135,7 @@ fn exchange(client: &mut Peer, server: &mut Peer, mut time: Duration) -> (Log, D
             server.receive(&mut datagram, time);
         }
         let from_server = flush(server, time);
-        if !server.address_validated {
-            log.unvalidated = (server.sent_size, server.received_size);
-            assert!(server.sent_size <= 3 * server.received_size);
-        }
+        assert!(server.address_validated || server.sent_size <= 3 * server.received_size);
         for mut datagram in from_server.iter().cloned() {
             log.server
                 .push((datagram.len(), datagram[0] & 0xb0 == 0x80));
@@ -176,7 +192,10 @@ fn a_client_and_a_server_complete_and_confirm_the_handshake() {
         assert_eq!(peer.state(), State::Established);
         assert!(peer.is_handshake_confirmed());
         assert_eq!(peer.error(), None);
+        assert_eq!(peer.session().negotiated_protocol(), None);
     }
+    assert_eq!(client.session().peer_certificates().len(), 1);
+    assert_eq!(server.session().peer_certificates().len(), 0);
     // Each side checked the other's identifiers.
     let server_parameters = client.peer_parameters().unwrap();
     assert_eq!(
@@ -239,8 +258,12 @@ fn a_server_sends_at_most_three_times_what_it_received_until_the_address_is_vali
 #[test]
 fn a_client_follows_one_retry() {
     let (connector, acceptor) = providers();
-    let mut tokens =
-        RetryTokens::new(acceptor.clone(), &mut SystemRandom, Duration::from_secs(10)).unwrap();
+    let mut tokens = RetryTokens::new(
+        acceptor.inner.clone(),
+        &mut SystemRandom,
+        Duration::from_secs(10),
+    )
+    .unwrap();
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 4433));
     let mut client = connect(&connector, &TransportParameters::default());
     let first = flush(&mut client, TIME);
@@ -265,6 +288,15 @@ fn a_client_follows_one_retry() {
     misdirected[6] ^= 1;
     assert!(!client.receive_retry(&connector, &misdirected).unwrap());
     assert!(!client.receive_retry(&connector, &[0x40]).unwrap());
+    // One without a token, and one whose source identifier is too long for these versions.
+    let header_size = 1 + 4 + 1 + 8 + 1 + 8;
+    let tokenless = [&retry[..header_size], &retry[retry.len() - TAG_SIZE..]].concat();
+    assert!(!client.receive_retry(&connector, &tokenless).unwrap());
+    let mut long_source = retry[..1 + 4 + 1 + 8].to_vec();
+    long_source.push(21);
+    long_source.extend([4; 21]);
+    long_source.extend(&retry[header_size..]);
+    assert!(!client.receive_retry(&connector, &long_source).unwrap());
     // `receive` drops a Retry, which `receive_retry` takes.
     client.receive(&mut retry.clone(), TIME);
     assert_eq!(client.retry_source, None);
@@ -428,13 +460,62 @@ fn an_idle_timeout_is_at_least_three_probe_timeouts() {
     assert_eq!(client.deadline(), Some(TIME + 3 * CONFIRMED_PROBE_TIMEOUT));
 }
 
+/// A datagram holding a packet that `from` seals at `level` with the next packet number, 4 bytes long, and `payload` as its plaintext, padded to 1200 bytes if Initial; `flip` is XORed into its first octet before protection.
+fn sealed(from: &mut Peer, level: Level, payload: &[u8], flip: u8) -> Vec<u8> {
+    let space = &mut from.spaces[index(level)];
+    let packet_number = PacketNumber::new(space.next).unwrap();
+    space.next += 1;
+    let packet_number_size = 4;
+    let mut output = vec![0; DATAGRAM_SIZE];
+    let (layout, header_size) = if level == Level::OneRtt {
+        let fields = ShortHeaderFields {
+            destination: &from.remote_id,
+            spin: false,
+            key_phase: false,
+            packet_number_size,
+            fixed_bit: true,
+        };
+        (None, fields.encode(&mut output).unwrap())
+    } else {
+        let fields = LongHeaderFields {
+            version: from.version,
+            packet_type: if level == Level::Initial {
+                LongPacketType::Initial
+            } else {
+                LongPacketType::Handshake
+            },
+            destination: &from.remote_id,
+            source: &from.local_id,
+            token: if level == Level::Initial {
+                &from.token
+            } else {
+                &[]
+            },
+            packet_number_size,
+            fixed_bit: true,
+        };
+        let layout = fields.encode(&mut output).unwrap();
+        (Some(layout), layout.packet_number_offset())
+    };
+    let payload_start = header_size + packet_number_size;
+    output[payload_start..payload_start + payload.len()].copy_from_slice(payload);
+    if level != Level::Initial {
+        output.truncate(payload_start + payload.len() + TAG_SIZE);
+    }
+    if let Some(layout) = layout {
+        let size = output.len() - header_size;
+        layout.set_length(&mut output, size).unwrap();
+    }
+    output[0] ^= flip;
+    from.crypto
+        .seal(level, packet_number, header_size, &mut output)
+        .unwrap();
+    output
+}
+
 /// Sends `frames` from `from` in a packet at `level`, which `to` receives.
 fn inject(from: &mut Peer, to: &mut Peer, level: Level, frames: &[u8], time: Duration) {
-    from.injected = Some((level, frames.to_vec()));
-    for mut datagram in flush(from, time) {
-        to.receive(&mut datagram, time);
-    }
-    assert_eq!(from.injected, None);
+    to.receive(&mut sealed(from, level, frames, 0), time);
 }
 
 /// The transport error that closed `peer`.
@@ -477,6 +558,12 @@ fn frames_a_peer_may_not_send_close_the_connection() {
         (&[0x30, 0xaa], violation, 0x30),
         // A frame that does not parse.
         (&[0x1f], TransportErrorCode::FRAME_ENCODING_ERROR, 0x1f),
+        // CRYPTO data too far beyond what the session has read.
+        (
+            &[0x06, 0x80, 0x00, 0x80, 0x00, 0x01, 0xaa],
+            TransportErrorCode::CRYPTO_BUFFER_EXCEEDED,
+            0x06,
+        ),
     ] {
         let (mut client, mut server, time) = established();
         inject(&mut client, &mut server, Level::OneRtt, frames, time);
@@ -614,6 +701,21 @@ fn constructors_refuse_what_the_connection_cannot_carry() {
         Connection::accept(&acceptor, header, &parameters, id(SERVER_ID), retry, TIME)
     };
     assert!(accept(&long_header(&first), None).is_ok());
+    let streams = TransportParameters {
+        initial_max_streams_bidi: 1,
+        ..parameters
+    };
+    assert_eq!(
+        refused(Connection::accept(
+            &acceptor,
+            &long_header(&first),
+            &streams,
+            id(SERVER_ID),
+            None,
+            TIME
+        )),
+        io::ErrorKind::InvalidInput
+    );
     assert_eq!(
         refused(accept(
             &long_header(&first),
@@ -643,4 +745,383 @@ fn send_needs_room_for_a_full_datagram() {
     let mut client = connect(&connector, &TransportParameters::default());
     assert_eq!(client.send(&mut [0; DATAGRAM_SIZE - 1], TIME), None);
     assert_eq!(flush(&mut client, TIME).len(), 2);
+}
+
+#[test]
+fn the_rest_of_a_datagram_that_does_not_parse_is_dropped() {
+    let (mut client, mut server, time) = established();
+    let mut truncated = vec![0xc0, 0, 0, 0, 1, 8];
+    truncated.extend([CLIENT_ID; 8]);
+    truncated.push(8);
+    truncated.extend([SERVER_ID; 8]);
+    for mut datagram in [
+        // A long header cut short; one of another version; an Initial packet cut short after its header.
+        vec![0x80],
+        vec![0xc0, 0, 0, 0, 5, 0, 0],
+        truncated,
+    ] {
+        client.receive(&mut datagram, time);
+    }
+    // A packet of another version ends the datagram, and the PING after it is not read.
+    let largest = client.spaces[2].received.largest();
+    let mut datagram = vec![0xc0, 0, 0, 0, 5, 0, 0];
+    datagram.extend(sealed(&mut server, Level::OneRtt, &[0x01], 0));
+    client.receive(&mut datagram, time);
+    assert_eq!(client.spaces[2].received.largest(), largest);
+    assert_eq!(client.error(), None);
+}
+
+#[test]
+fn a_packet_without_the_fixed_bit_is_dropped_unless_the_quic_bit_is_greased() {
+    let (connector, acceptor) = providers();
+    let defaults = TransportParameters::default();
+    let greased = TransportParameters {
+        grease_quic_bit: true,
+        ..defaults
+    };
+    // A long header's fixed bit is not protected; the server drops its Initial packets before opening them.
+    let mut client = connect(&connector, &defaults);
+    let mut first = flush(&mut client, TIME);
+    for datagram in &mut first {
+        datagram[0] &= !0x40;
+    }
+    let server = accept(&acceptor, &mut first, None);
+    assert_eq!(server.spaces[0].received.largest(), None);
+    // A client that does not grease drops a short header without it, and a server that greases takes one.
+    let (mut client, mut server) = start(&connector, &acceptor, &defaults, &greased);
+    exchange(&mut client, &mut server, TIME);
+    let largest = server.spaces[2].received.largest();
+    inject(&mut client, &mut server, Level::OneRtt, &[0x01], TIME);
+    assert!(server.spaces[2].received.largest() > largest);
+    let largest = client.spaces[2].received.largest();
+    let mut datagram = sealed(&mut server, Level::OneRtt, &[0x01], 0x40);
+    client.receive(&mut datagram, TIME);
+    assert_eq!(client.spaces[2].received.largest(), largest);
+    let mut datagram = sealed(&mut client, Level::OneRtt, &[0x01], 0x40);
+    server.receive(&mut datagram, TIME);
+    assert!(server.spaces[2].received.largest() > largest);
+    assert_eq!((client.error(), server.error()), (None, None));
+}
+
+#[test]
+fn a_duplicate_packet_is_not_processed_again() {
+    let (mut client, mut server, time) = established();
+    let datagram = sealed(&mut client, Level::OneRtt, &[0x01], 0);
+    server.receive(&mut datagram.clone(), time);
+    let (_, time) = exchange(&mut client, &mut server, time);
+    // Acknowledged once, and not again.
+    server.receive(&mut datagram.clone(), time);
+    assert_eq!(server.deadline(), None);
+    assert!(flush(&mut server, time + Duration::from_secs(1)).is_empty());
+}
+
+#[test]
+fn a_packet_with_reserved_bits_or_without_frames_closes_the_connection() {
+    for (payload, flip) in [(&[0x01][..], 0x08), (&[][..], 0)] {
+        let (mut client, mut server, time) = established();
+        let mut datagram = sealed(&mut client, Level::OneRtt, payload, flip);
+        server.receive(&mut datagram, time);
+        assert_eq!(
+            local_error(&server),
+            Some((TransportErrorCode::PROTOCOL_VIOLATION, Some(0)))
+        );
+    }
+}
+
+#[test]
+fn handshake_data_left_behind_when_the_session_moves_on_closes_the_connection() {
+    let (connector, acceptor) = providers();
+    let mut client = connect(&connector, &TransportParameters::default());
+    let mut first = flush(&mut client, TIME);
+    // A CRYPTO frame beyond the ClientHello, which the server buffers and never reads.
+    let mut frame = vec![0x06, 0x80, 0, 0, 0];
+    frame[1..5].copy_from_slice(
+        &(0x8000_0000 | (client.spaces[0].crypto.len() as u32 + 10)).to_be_bytes(),
+    );
+    frame.extend([0x01, 0xaa]);
+    let mut server = Connection::accept(
+        &acceptor,
+        &long_header(&first[0]),
+        &TransportParameters::default(),
+        id(SERVER_ID),
+        None,
+        TIME,
+    )
+    .unwrap();
+    server.receive(&mut sealed(&mut client, Level::Initial, &frame, 0), TIME);
+    for datagram in &mut first {
+        server.receive(datagram, TIME);
+    }
+    assert_eq!(
+        local_error(&server),
+        Some((TransportErrorCode::PROTOCOL_VIOLATION, Some(0)))
+    );
+}
+
+#[test]
+fn a_client_without_an_identifier_may_not_issue_more() {
+    let (connector, acceptor) = providers();
+    let empty = ConnectionId::new(&[]).unwrap();
+    let defaults = TransportParameters::default();
+    let mut client = Connection::connect(
+        &connector,
+        "localhost",
+        Version::V1,
+        &defaults,
+        empty,
+        id(ORIGINAL_DESTINATION),
+        TIME,
+    )
+    .unwrap();
+    let mut first = flush(&mut client, TIME);
+    let mut server = accept(&acceptor, &mut first, None);
+    exchange(&mut client, &mut server, TIME);
+    assert!(client.is_handshake_confirmed() && server.is_handshake_confirmed());
+    assert_eq!(server.remote_id, empty);
+    let mut frame = vec![0x18, 0x01, 0x00, 0x08];
+    frame.extend([5; 8]);
+    frame.extend([0; 16]);
+    inject(&mut client, &mut server, Level::OneRtt, &frame, TIME);
+    assert_eq!(
+        local_error(&server),
+        Some((TransportErrorCode::PROTOCOL_VIOLATION, Some(0x18)))
+    );
+}
+
+#[test]
+fn a_server_refuses_a_client_whose_source_is_not_its_initial_source() {
+    let (connector, acceptor) = providers();
+    let mut client = connect(&connector, &TransportParameters::default());
+    client.local_id = id(9);
+    let mut first = flush(&mut client, TIME);
+    let server = accept(&acceptor, &mut first, None);
+    assert_eq!(
+        local_error(&server),
+        Some((TransportErrorCode::TRANSPORT_PARAMETER_ERROR, Some(0)))
+    );
+}
+
+#[test]
+fn after_a_peer_key_update_the_previous_keys_go_three_probe_timeouts_later() {
+    let (mut client, mut server, time) = established();
+    // A key update needs an acknowledged packet of the current phase.
+    assert!(!client.crypto.update_keys());
+    inject(&mut client, &mut server, Level::OneRtt, &[0x01], time);
+    let (_, time) = exchange(&mut client, &mut server, time);
+    assert!(client.crypto.update_keys());
+    inject(&mut client, &mut server, Level::OneRtt, &[0x01], time);
+    let until = time + 3 * CONFIRMED_PROBE_TIMEOUT;
+    assert_eq!(server.previous_keys_until, Some(until));
+    let (_, time) = exchange(&mut client, &mut server, time);
+    assert_eq!(server.deadline(), Some(until));
+    server.on_deadline(until - Duration::from_millis(1));
+    assert_eq!(server.previous_keys_until, Some(until));
+    server.on_deadline(until);
+    assert_eq!(server.previous_keys_until, None);
+    assert_eq!(server.deadline(), None);
+    inject(&mut client, &mut server, Level::OneRtt, &[0x01], time);
+    assert_eq!(server.error(), None);
+}
+
+#[test]
+fn a_space_out_of_packet_numbers_sends_nothing() {
+    let (mut client, _, time) = established();
+    client.spaces[2].next = PacketNumber::MAX.value() + 1;
+    client.close(VarInt::from_u32(1), b"", time);
+    assert!(flush(&mut client, time).is_empty());
+}
+
+#[test]
+fn a_server_sends_no_more_than_its_allowance_however_small() {
+    let (connector, acceptor) = providers();
+    let defaults = TransportParameters::default();
+    // A server with its first flight to send, closing or not, and one with an acknowledgment and a PATH_RESPONSE due.
+    for case in 0..3 {
+        for allowance in 0..120 {
+            let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
+            let mut time = TIME;
+            match case {
+                0 => {}
+                1 => server.close(VarInt::from_u32(1), b"a reason", TIME),
+                _ => {
+                    (_, time) = exchange(&mut client, &mut server, TIME);
+                    let mut challenge = vec![0x1a];
+                    challenge.extend([7; PATH_DATA_SIZE]);
+                    inject(&mut client, &mut server, Level::OneRtt, &challenge, time);
+                    time += Duration::from_millis(25);
+                    server.address_validated = false;
+                }
+            }
+            server.sent_size = 3 * server.received_size - allowance;
+            let sent: usize = flush(&mut server, time).iter().map(Vec::len).sum();
+            assert!(sent as u64 <= allowance, "{case} {allowance}: {sent}");
+        }
+    }
+}
+
+#[test]
+fn a_packet_too_small_for_header_protection_is_padded() {
+    let (mut client, mut server, time) = established();
+    // Once the server has acknowledged all it received, so that the packet carries no ACK frame.
+    inject(&mut client, &mut server, Level::OneRtt, &[0x01], time);
+    let (_, time) = exchange(&mut client, &mut server, time);
+    assert!(!server.spaces[2].received.has_unacknowledged());
+    server.handshake_done_pending = true;
+    let mut datagrams = flush(&mut server, time);
+    // HANDSHAKE_DONE alone, after a 1-byte packet number, and PADDING to the end of the sample.
+    assert_eq!(datagrams.len(), 1);
+    assert_eq!(datagrams[0].len(), 1 + 8 + PROTECTED_SIZE_LOWER_LIMIT);
+    client.receive(&mut datagrams[0], time);
+    assert_eq!(client.error(), None);
+    assert!(client.spaces[2].received.has_unacknowledged());
+}
+
+#[test]
+fn a_failed_handshake_closes_with_the_tls_alert() {
+    let (connector, acceptor) = providers();
+    let mut client = Connection::connect(
+        &connector,
+        "elsewhere.localhost",
+        Version::V1,
+        &TransportParameters::default(),
+        id(CLIENT_ID),
+        id(ORIGINAL_DESTINATION),
+        TIME,
+    )
+    .unwrap();
+    let mut first = flush(&mut client, TIME);
+    let mut server = accept(&acceptor, &mut first, None);
+    exchange(&mut client, &mut server, TIME);
+    let Some((code, Some(0x06))) = local_error(&client) else {
+        panic!("{:?}", client.error());
+    };
+    assert_eq!(code.0 & !0xff, 0x100, "{code:?}");
+    assert_eq!(server.state(), State::Draining);
+}
+
+#[test]
+fn a_provider_that_fails_fails_the_constructors() {
+    let (connector, acceptor) = providers();
+    let defaults = TransportParameters::default();
+    let mut client = connect(&connector, &defaults);
+    let first = flush(&mut client, TIME);
+    let accept = || {
+        Connection::accept(
+            &acceptor,
+            &long_header(&first[0]),
+            &defaults,
+            id(SERVER_ID),
+            None,
+            TIME,
+        )
+        .is_err()
+    };
+    let connect = || {
+        Connection::connect(
+            &connector,
+            "localhost",
+            Version::V1,
+            &defaults,
+            id(CLIENT_ID),
+            id(ORIGINAL_DESTINATION),
+            TIME,
+        )
+        .is_err()
+    };
+    connector.faults().start = true;
+    acceptor.faults().start = true;
+    assert!(connect() && accept());
+    connector.faults().start = false;
+    acceptor.faults().start = false;
+    connector.faults().initial_keys = Some(0);
+    acceptor.faults().initial_keys = Some(0);
+    assert!(connect() && accept());
+}
+
+#[test]
+fn a_provider_that_fails_fails_a_retry() {
+    let (connector, acceptor) = providers();
+    let mut tokens = RetryTokens::new(
+        acceptor.inner.clone(),
+        &mut SystemRandom,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let mut client = connect(&connector, &TransportParameters::default());
+    let first = flush(&mut client, TIME);
+    let mut output = [0; DATAGRAM_SIZE];
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 4433));
+    let retry = tokens
+        .retry(
+            &mut SystemRandom,
+            &long_header(&first[0]),
+            &id(4),
+            address,
+            TIME,
+            &mut output,
+        )
+        .unwrap();
+    connector.faults().retry_tag = true;
+    assert!(client.receive_retry(&connector, retry).is_err());
+    connector.faults().retry_tag = false;
+    connector.faults().initial_keys = Some(0);
+    assert!(client.receive_retry(&connector, retry).is_err());
+    assert_eq!(client.retry_source, None);
+}
+
+#[test]
+fn packets_that_fail_to_open_beyond_the_integrity_limit_close_the_connection() {
+    let (connector, acceptor) = providers();
+    let defaults = TransportParameters::default();
+    let mut client = connect(&connector, &defaults);
+    let first = flush(&mut client, TIME);
+    let mut server = accept(&acceptor, &mut first.clone(), None);
+    let forged = || {
+        let mut forged = first[1].clone();
+        *forged.last_mut().unwrap() ^= 1;
+        forged
+    };
+    server.receive(&mut forged(), TIME);
+    assert_eq!(server.error(), None);
+    acceptor.faults().integrity_limit = Some(1);
+    server.receive(&mut forged(), TIME);
+    assert_eq!(
+        local_error(&server),
+        Some((TransportErrorCode::AEAD_LIMIT_REACHED, Some(0)))
+    );
+}
+
+#[test]
+fn a_packet_that_does_not_seal_closes_the_connection_silently() {
+    let (connector, _) = providers();
+    let mut client = connect(&connector, &TransportParameters::default());
+    connector.faults().seal = true;
+    assert!(flush(&mut client, TIME).is_empty());
+    assert_eq!(client.state(), State::Closed);
+    assert_eq!(
+        local_error(&client),
+        Some((TransportErrorCode::AEAD_LIMIT_REACHED, Some(0)))
+    );
+}
+
+#[test]
+fn transport_parameters_that_do_not_parse_close_the_connection() {
+    for client_sends in [false, true] {
+        let (connector, acceptor) = providers();
+        // A parameter whose size runs past the end.
+        let parameters = Some(vec![0x01, 0x08, 0x00]);
+        if client_sends {
+            connector.faults().parameters = parameters;
+        } else {
+            acceptor.faults().parameters = parameters;
+        }
+        let defaults = TransportParameters::default();
+        let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
+        exchange(&mut client, &mut server, TIME);
+        let receiver = if client_sends { &server } else { &client };
+        assert_eq!(
+            local_error(receiver),
+            Some((TransportErrorCode::TRANSPORT_PARAMETER_ERROR, Some(0)))
+        );
+    }
 }
