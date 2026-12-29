@@ -249,10 +249,10 @@ impl Harness {
                         && issued.version == header.version()
                         && time - issued.time < LIFETIME
                 });
-                // An identifier the client chose must be at least 8 bytes; a validated one is the endpoint's.
+                // An identifier the client chose must be at least 8 bytes, and so are the endpoint's.
                 assert!(
-                    validated || header.destination().len() >= 8,
-                    "accepted a client's identifier of under 8 bytes"
+                    header.destination().len() >= 8,
+                    "accepted an identifier of under 8 bytes"
                 );
                 if self.validation == AddressValidation::Always {
                     assert!(

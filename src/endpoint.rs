@@ -221,7 +221,7 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
 
     /// Takes a datagram that arrived from `address` at `time`, returning what it is for, and writing any answer into `output`; an answer is never longer than the datagram.
     ///
-    /// A datagram whose destination identifier routes to a connection goes to it, whatever it holds. A client's Initial packet in a datagram of at least [`DATAGRAM_SIZE`] bytes, to an identifier that routes nowhere, of at least 8 bytes unless the packet's token is valid, may start a connection:
+    /// A datagram whose destination identifier routes to a connection goes to it, whatever it holds. A client's Initial packet in a datagram of at least [`DATAGRAM_SIZE`] bytes, to an identifier that routes nowhere, of at least 8 bytes, may start a connection:
     ///
     /// - with a Retry token this endpoint issued to the address, it does, its address validated;
     /// - with one it issued, but that it does not accept, it is answered with a close with `INVALID_TOKEN`, if it opens ([§8.1.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.1.2)), up to the [limit](Self::set_invalid_token_close_limit) a second, and dropped past it;
@@ -295,10 +295,8 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
                 }
             }
         };
-        // An identifier the client chose must be at least 8 bytes (§7.2); a validated one is this endpoint's, which the token authenticates.
-        if original_destination.is_none()
-            && destination.len() < ORIGINAL_DESTINATION_SIZE_LOWER_LIMIT
-        {
+        // An identifier the client chose must be at least 8 bytes (§7.2), and so are this endpoint's Retries': 12 bytes, or the generator's, whose nonces are at least 6.
+        if destination.len() < ORIGINAL_DESTINATION_SIZE_LOWER_LIMIT {
             return Received::Dropped;
         }
         if original_destination.is_none() && self.validation == AddressValidation::Always {
@@ -415,16 +413,16 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
         }
     }
 
-    /// Whether a load balancer could have routed a client's Initial packet to `destination` by decoding it under this endpoint's configuration: it has the configuration's codepoint, and holds its plaintext, or under clear text, its server identifier, which a balancer reads from the first octets ([QUIC-LB §5.5](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-5.5)). A Retry then has an identifier from the generator, which routes the client's next Initial packets here too; otherwise the balancer routes both by their addresses.
+    /// Whether a load balancer could have routed a client's Initial packet to `destination` by decoding it under this endpoint's configuration: it has the configuration's codepoint, and under encryption holds its plaintext. Under clear text a balancer reads the server identifier from the first octets ([QUIC-LB §5.5](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-5.5)), and may read a shorter one than this server's, of as little as 1 byte, so any identifier of the codepoint here, at least 8 bytes, could decode. A Retry then has an identifier from the generator, which routes the client's next Initial packets here too; otherwise the balancer routes both by their addresses.
     #[inline]
     fn decodes(&self, destination: &[u8]) -> bool {
         let codec = self.generator.codec();
         let configuration = codec.configuration();
-        let size = match configuration.protection {
-            ServerIdProtection::ClearText => configuration.server_id_size,
-            ServerIdProtection::Encrypted(_) => codec.plaintext_size(),
-        };
-        Codepoint::of(destination[0]) == Some(configuration.codepoint) && destination.len() > size
+        Codepoint::of(destination[0]) == Some(configuration.codepoint)
+            && match configuration.protection {
+                ServerIdProtection::ClearText => true,
+                ServerIdProtection::Encrypted(_) => destination.len() > codec.plaintext_size(),
+            }
     }
 
     #[inline]

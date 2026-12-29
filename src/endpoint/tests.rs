@@ -339,13 +339,13 @@ fn validates_an_address_then_accepts_and_routes() {
     assert_eq!(host.receive(&ping, address(), time), Outcome::Dropped);
 }
 
-/// The endpoint's identifiers may be shorter than the 8 bytes a client's must be: here 6, the fewest QUIC-LB allows.
+/// The endpoint's identifiers may be as short as the 8 bytes a client's must be, the fewest a generator issues, of a 1-byte server identifier and a 6-byte nonce.
 #[test]
-fn validates_an_address_with_identifiers_shorter_than_a_clients() {
+fn validates_an_address_with_the_shortest_identifiers() {
     let codec = ConnectionIdCodec::new(RoutingConfiguration {
         codepoint: Codepoint::new(2).unwrap(),
         server_id_size: 1,
-        nonce_size: 4,
+        nonce_size: 6,
         server_use_size: 0,
         self_described_size: false,
         protection: ServerIdProtection::ClearText,
@@ -368,7 +368,7 @@ fn validates_an_address_with_identifiers_shorter_than_a_clients() {
     );
     let server = host.connections[0].as_ref().unwrap();
     assert_established(&client, server);
-    assert_eq!(server.local_id().len(), 6);
+    assert_eq!(server.local_id().len(), 8);
     // An identifier that short from a client, without a token, is dropped.
     let short = crafted(LongPacketType::Initial, &[3; 7], &[], DATAGRAM_SIZE);
     assert_eq!(host.receive(&short, address(), time), Outcome::Dropped);
@@ -790,12 +790,12 @@ fn a_retry_brings_a_balanced_client_back() {
     assert_eq!(retry_source(&[3 << 5; 9]), 0b111);
 }
 
-/// Under clear text a load balancer reads the server identifier from the first octets, so it could route any identifier of the configuration's codepoint longer than that, and a Retry to one spends a nonce, as the generator shows.
+/// Under clear text a load balancer reads the server identifier from the first octets, and may read a shorter one than this server's 8 bytes, so it could route any identifier of the configuration's codepoint, here an 8-byte one, and a Retry to one spends a nonce, as the generator shows.
 #[test]
-fn a_clear_text_identifier_decodes_by_its_server_identifier() {
+fn a_clear_text_identifier_decodes_by_its_first_octets() {
     let codec = ConnectionIdCodec::new(RoutingConfiguration {
         codepoint: Codepoint::new(2).unwrap(),
-        server_id_size: 1,
+        server_id_size: 8,
         nonce_size: 7,
         server_use_size: 0,
         self_described_size: false,
@@ -804,7 +804,7 @@ fn a_clear_text_identifier_decodes_by_its_server_identifier() {
     .unwrap();
     let generator = ConnectionIdGenerator::new(
         codec,
-        ServerId::new(&[1]).unwrap(),
+        ServerId::new(&[1; 8]).unwrap(),
         SYSTEM,
         &mut Sequence(4),
     )

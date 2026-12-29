@@ -92,7 +92,7 @@ pub struct RoutingConfiguration {
     pub server_id_size: usize,
     /// The size of the nonce, at least 4 bytes; with the server identifier, at most 19.
     ///
-    /// Nonces without a tick, of clear-text configurations or under 8 bytes, run out after `2^(8 × min(size, 8) − 1)` identifiers, and anyone can make a server issue them by sending Initial packets from spoofed addresses: 4-byte nonces in about half an hour at a million a second, and 5-byte ones in about six days. Choose 6 bytes or more for those, and watch [`ConnectionIdGenerator::remaining`](crate::ConnectionIdGenerator::remaining).
+    /// Nonces without a tick, of clear-text configurations or under 8 bytes, run out after `2^(8 × min(size, 8) − 1)` identifiers, and anyone can make a server issue them by sending Initial packets from spoofed addresses, so a [`ConnectionIdGenerator`](crate::ConnectionIdGenerator) refuses nonces under 6 bytes ([`GeneratorError::NonceSize`](crate::GeneratorError::NonceSize)); watch its [`remaining`](crate::ConnectionIdGenerator::remaining) nonces.
     pub nonce_size: usize,
     /// The size of the bytes a server appends for its own use, which every server of the configuration appends alike. A router that does not know it may give 0, and then reads short headers' destination identifiers as their routable prefix alone, which routes the same.
     pub server_use_size: usize,

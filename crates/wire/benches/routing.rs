@@ -87,7 +87,7 @@ const ISSUED: Duration = START.checked_add(Duration::from_secs(1)).unwrap();
 /// Issuing under the default configuration, whose nonces carry a tick, or under 3 + 5 bytes or in clear text, whose nonces do not.
 const ISSUE_CASES: [(&str, usize, bool); 3] = [
     ("issue", 8, true),
-    ("issue-without-tick", 5, true),
+    ("issue-without-tick", 6, true),
     ("issue-clear-text", 8, false),
 ];
 

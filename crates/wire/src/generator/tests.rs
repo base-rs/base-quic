@@ -115,7 +115,7 @@ fn nonces_run_out_after_every_count() {
 fn issues_distinct_routable_identifiers() {
     let mut random = Sequence(0x1234_5678_9abc_def0);
     for protection in [KEY, ServerIdProtection::ClearText] {
-        for (nonce_size, server_use_size) in [(4, 0), (7, 0), (8, 2), (12, 4), (16, 0)] {
+        for (nonce_size, server_use_size) in [(6, 0), (7, 0), (8, 2), (12, 4), (16, 0)] {
             let codec = codec(3, nonce_size, server_use_size, protection);
             let server_id = ServerId::new(&[7, 8, 9]).unwrap();
             let timed = protection == KEY && nonce_size >= 8;
@@ -203,7 +203,7 @@ fn bytes_beyond_the_tick_and_count_are_random() {
 #[test]
 fn checks_sizes_and_the_clock() {
     let mut random = Sequence(77);
-    let codec_without_tick = codec(2, 4, 1, ServerIdProtection::ClearText);
+    let codec_without_tick = codec(2, 6, 1, ServerIdProtection::ClearText);
     let server_id = ServerId::new(&[1, 2]).unwrap();
     assert_eq!(
         ConnectionIdGenerator::new(
@@ -215,6 +215,25 @@ fn checks_sizes_and_the_clock() {
         .err(),
         Some(GeneratorError::ServerIdSize)
     );
+    // Nonces shorter than 6 bytes carry no tick, and could be used up by anyone who can make the server issue them.
+    for (nonce_size, protection, refused) in [
+        (4, ServerIdProtection::ClearText, true),
+        (5, ServerIdProtection::ClearText, true),
+        (5, KEY, true),
+        (6, KEY, false),
+    ] {
+        let made = ConnectionIdGenerator::new(
+            codec(2, nonce_size, 0, protection),
+            server_id,
+            EPOCH,
+            &mut random,
+        );
+        assert_eq!(
+            made.err() == Some(GeneratorError::NonceSize),
+            refused,
+            "{nonce_size} {protection:?}"
+        );
+    }
     // Without a tick the clock is not read, so a clock before the epoch is accepted.
     let before = EPOCH - Duration::from_secs(1);
     let mut generator =
@@ -239,6 +258,10 @@ fn checks_sizes_and_the_clock() {
     assert_eq!(
         format!("{}", GeneratorError::ServerIdSize),
         "server identifier is not the configuration's size"
+    );
+    assert_eq!(
+        format!("{}", GeneratorError::NonceSize),
+        "nonces are shorter than 6 bytes"
     );
     assert_eq!(
         format!("{}", GeneratorError::Clock),
@@ -540,7 +563,7 @@ fn random_readings_keep_the_generators_promises() {
         let (nonce_size, server_use_size) = if timed {
             (8, usize::from(choice() % 2))
         } else {
-            (4, 1)
+            (6, 1)
         };
         let codec = codec(3, nonce_size, server_use_size, KEY);
         let server_use = &[0x5a][..server_use_size];
@@ -729,9 +752,13 @@ fn the_masked_tick_passes_the_left_half_collision_statistic() {
     ) -> ConnectionId| {
         let mut total = 0.0;
         for server in 0..SERVERS {
-            let server_id = ServerId::new(&[server]).unwrap();
-            let mut generator =
-                ConnectionIdGenerator::new(codec.clone(), server_id, EPOCH, random).unwrap();
+            // Built directly, as `new` refuses nonces this short without a tick, drawing the key it would.
+            let mut generator = ConnectionIdGenerator {
+                codec: codec.clone(),
+                server_id: ServerId::new(&[server]).unwrap(),
+                nonces: NonceSequence::new(random_key(random), 31),
+                prepared: Prepared::NONE,
+            };
             let mut buckets = [0f64; 32];
             for tick in 0..32 {
                 for _ in 0..1 << 15 {
@@ -810,7 +837,7 @@ fn instances_collide_at_the_random_permutation_rate() {
     const BITS: u32 = 12;
     const ISSUED: u64 = 64;
     const TRIALS: u32 = 400;
-    let codec = codec(3, 4, 0, ServerIdProtection::ClearText);
+    let codec = codec(3, 6, 0, ServerIdProtection::ClearText);
     let server_id = ServerId::new(&[7, 8, 9]).unwrap();
     let mut random = Sequence(0xdead_beef_cafe_f00d);
     let mut collisions = 0u32;

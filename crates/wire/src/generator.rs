@@ -19,6 +19,8 @@ const PERMUTATION_ROUND_COUNT: u8 = 8;
 
 /// The size of nonce from which encrypted configurations prefix their nonces with time, so that nonces stay unique across restarts.
 const TIMED_NONCE_SIZE: usize = 8;
+/// The smallest nonce a generator issues, which carries no tick; see [`GeneratorError::NonceSize`].
+const UNTIMED_NONCE_SIZE_LOWER_LIMIT: usize = 6;
 
 /// The bits of a time-prefixed nonce that hold the tick, in seconds: 136 years.
 const TICK_BITS: u32 = 32;
@@ -91,7 +93,7 @@ impl ConnectionIdGenerator {
     ///
     /// # Errors
     ///
-    /// [`GeneratorError::ServerIdSize`] if `server_id`'s size is not the configuration's, and [`GeneratorError::Clock`] if the configuration's nonces carry a tick and `time` is before [`EPOCH`](Self::EPOCH).
+    /// [`GeneratorError::ServerIdSize`] if `server_id`'s size is not the configuration's, [`GeneratorError::NonceSize`] if its nonces are shorter than 6 bytes, and [`GeneratorError::Clock`] if the configuration's nonces carry a tick and `time` is before [`EPOCH`](Self::EPOCH).
     pub fn new(
         codec: ConnectionIdCodec,
         server_id: ServerId,
@@ -104,6 +106,10 @@ impl ConnectionIdGenerator {
         }
         let nonce_size = configuration.nonce_size;
         let encrypted = matches!(configuration.protection, ServerIdProtection::Encrypted(_));
+        // Nonces this short carry no tick.
+        if nonce_size < UNTIMED_NONCE_SIZE_LOWER_LIMIT {
+            return Err(GeneratorError::NonceSize);
+        }
         let nonces = if encrypted && nonce_size >= TIMED_NONCE_SIZE {
             let seconds = seconds_since_epoch(time).ok_or(GeneratorError::Clock)?;
             let bits = (8 * nonce_size as u32 - 1 - TICK_BITS).min(63);
@@ -250,6 +256,10 @@ pub enum Remaining {
 pub enum GeneratorError {
     /// The server identifier is not the configuration's size.
     ServerIdSize,
+    /// The configuration's nonces are shorter than 6 bytes.
+    ///
+    /// Nonces that short carry no tick, so they run out after `2^(8 × size − 1)` identifiers, after which the generator issues none, and anyone can make a server issue them by sending Initial packets from spoofed addresses: 4-byte nonces would run out in about half an hour at a million packets a second, and 5-byte ones in about six days. QUIC-LB allows them ([§5.4](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-5.4)), and a [`ConnectionIdCodec`] still decodes them, for routing to servers that issue them.
+    NonceSize,
     /// The wall clock is before [`ConnectionIdGenerator::EPOCH`], so its ticks could repeat an earlier instance's.
     Clock,
 }
@@ -258,6 +268,7 @@ impl fmt::Display for GeneratorError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             GeneratorError::ServerIdSize => "server identifier is not the configuration's size",
+            GeneratorError::NonceSize => "nonces are shorter than 6 bytes",
             GeneratorError::Clock => "wall clock is before the nonce epoch",
         })
     }
