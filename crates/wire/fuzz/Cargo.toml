@@ -29,6 +29,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "endpoint"
+path = "fuzz_targets/endpoint.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "crypto_stream"
 path = "fuzz_targets/crypto_stream.rs"
 test = false

@@ -3,12 +3,14 @@
 
 //! Connection identifiers, [RFC 9000 §5.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-5.1).
 
+use core::borrow::Borrow;
+use core::hash::{Hash, Hasher};
 use core::{fmt, ops::Deref};
 
 /// A connection identifier of at most [`SIZE_LIMIT`](Self::SIZE_LIMIT) bytes, the limit of QUIC versions 1 and 2, held inline.
 ///
-/// Identifiers may be empty, when an endpoint chooses not to be addressed by one ([RFC 9000 §5.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-5.1)). Ordering, equality and hashing are those of the bytes.
-#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
+/// Identifiers may be empty, when an endpoint chooses not to be addressed by one ([RFC 9000 §5.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-5.1)). Ordering, equality and hashing are those of the bytes, so that a map keyed by identifiers finds one by its bytes, as a datagram holds them.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ConnectionId {
     // Bytes past `size` are zero, so the derived comparisons agree with those of the slices.
     bytes: [u8; Self::SIZE_LIMIT],
@@ -68,6 +70,20 @@ impl Deref for ConnectionId {
     }
 }
 
+impl Hash for ConnectionId {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_bytes().hash(state);
+    }
+}
+
+impl Borrow<[u8]> for ConnectionId {
+    #[inline]
+    fn borrow(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
 impl AsRef<[u8]> for ConnectionId {
     fn as_ref(&self) -> &[u8] {
         self.as_bytes()
@@ -103,7 +119,9 @@ impl core::error::Error for ConnectionIdSizeError {}
 #[cfg(test)]
 mod tests {
     use super::{ConnectionId, ConnectionIdSizeError};
-    use std::{collections::BTreeSet, format};
+    use core::hash::BuildHasher;
+    use std::collections::{BTreeSet, HashMap, hash_map::RandomState};
+    use std::format;
 
     #[test]
     fn holds_up_to_twenty_bytes() {
@@ -145,6 +163,15 @@ mod tests {
             .collect();
         assert_eq!(ordered, slices);
         assert_ne!(ConnectionId::new(&[0]), ConnectionId::new(&[]));
+        // A map finds identifiers by their bytes, which hash alike.
+        let state = RandomState::new();
+        let map: HashMap<ConnectionId, usize> = identifiers.iter().copied().zip(0..).collect();
+        for (bytes, index) in slices.iter().zip(0..) {
+            let identifier = ConnectionId::new(bytes).unwrap();
+            assert_eq!(state.hash_one(identifier), state.hash_one(*bytes));
+            assert_eq!(map.get(*bytes), Some(&index));
+        }
+        assert_eq!(map.get(&[3][..]), None);
     }
 
     #[test]

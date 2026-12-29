@@ -299,6 +299,7 @@ dependencies = [
 name = "base-quic"
 version = "0.0.0"
 dependencies = [
+ "aes",
  "base-endpoint",
  "base-quic-wire",
  "bytes",

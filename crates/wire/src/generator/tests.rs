@@ -2,15 +2,20 @@
 // Copyright, 2026, by Samuel Williams.
 
 use super::{
-    ClockBehind, ConnectionIdGenerator, GeneratorError, IssueError, NonceSequence, Remaining,
-    TICK_BITS, mix, random_key,
+    BATCH_LENGTH, ClockBehind, ConnectionIdGenerator, GeneratorError, IssueError, NonceSequence,
+    Prepared, Remaining, TICK_BITS, mix, random_key,
 };
 use crate::{
-    Codepoint, ConnectionId, ConnectionIdCodec, ConnectionIdCodecs, RoutingConfiguration, ServerId,
-    ServerIdProtection, is_unroutable, random::tests::Sequence,
+    Codepoint, ConnectionId, ConnectionIdCodec, ConnectionIdCodecs, RandomSource,
+    RoutingConfiguration, ServerId, ServerIdProtection, is_unroutable, random::tests::Sequence,
 };
 use core::time::Duration;
-use std::{collections::BTreeSet, format, string::String, vec::Vec};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::String,
+    vec::Vec,
+};
 
 const EPOCH: Duration = ConnectionIdGenerator::EPOCH;
 const KEY: ServerIdProtection = ServerIdProtection::Encrypted([0x42; 16]);
@@ -110,7 +115,7 @@ fn nonces_run_out_after_every_count() {
 fn issues_distinct_routable_identifiers() {
     let mut random = Sequence(0x1234_5678_9abc_def0);
     for protection in [KEY, ServerIdProtection::ClearText] {
-        for (nonce_size, server_use_size) in [(4, 0), (7, 0), (8, 2), (12, 4), (16, 0)] {
+        for (nonce_size, server_use_size) in [(6, 0), (7, 0), (8, 2), (12, 4), (16, 0)] {
             let codec = codec(3, nonce_size, server_use_size, protection);
             let server_id = ServerId::new(&[7, 8, 9]).unwrap();
             let timed = protection == KEY && nonce_size >= 8;
@@ -198,7 +203,7 @@ fn bytes_beyond_the_tick_and_count_are_random() {
 #[test]
 fn checks_sizes_and_the_clock() {
     let mut random = Sequence(77);
-    let codec_without_tick = codec(2, 4, 1, ServerIdProtection::ClearText);
+    let codec_without_tick = codec(2, 6, 1, ServerIdProtection::ClearText);
     let server_id = ServerId::new(&[1, 2]).unwrap();
     assert_eq!(
         ConnectionIdGenerator::new(
@@ -210,6 +215,25 @@ fn checks_sizes_and_the_clock() {
         .err(),
         Some(GeneratorError::ServerIdSize)
     );
+    // Nonces shorter than 6 bytes carry no tick, and could be used up by anyone who can make the server issue them.
+    for (nonce_size, protection, refused) in [
+        (4, ServerIdProtection::ClearText, true),
+        (5, ServerIdProtection::ClearText, true),
+        (5, KEY, true),
+        (6, KEY, false),
+    ] {
+        let made = ConnectionIdGenerator::new(
+            codec(2, nonce_size, 0, protection),
+            server_id,
+            EPOCH,
+            &mut random,
+        );
+        assert_eq!(
+            made.err() == Some(GeneratorError::NonceSize),
+            refused,
+            "{nonce_size} {protection:?}"
+        );
+    }
     // Without a tick the clock is not read, so a clock before the epoch is accepted.
     let before = EPOCH - Duration::from_secs(1);
     let mut generator =
@@ -219,7 +243,9 @@ fn checks_sizes_and_the_clock() {
         Err(IssueError::ServerUseSize)
     );
     assert!(generator.issue(&[0], before, &mut random).is_ok());
+    // Every count used, and none prepared.
     generator.nonces.next = 1 << generator.nonces.bits;
+    generator.prepared = Prepared::NONE;
     assert_eq!(
         generator.issue(&[0], before, &mut random),
         Err(IssueError::Exhausted)
@@ -232,6 +258,10 @@ fn checks_sizes_and_the_clock() {
     assert_eq!(
         format!("{}", GeneratorError::ServerIdSize),
         "server identifier is not the configuration's size"
+    );
+    assert_eq!(
+        format!("{}", GeneratorError::NonceSize),
+        "nonces are shorter than 6 bytes"
     );
     assert_eq!(
         format!("{}", GeneratorError::Clock),
@@ -409,6 +439,214 @@ fn renews_its_tick_when_the_count_runs_out() {
     assert_ne!(orders[1], orders[2]);
 }
 
+/// Prepared in batches, a generator's nonces are the ones it writes one at a time, with and without a tick, and so are its counts left.
+#[test]
+fn batches_issue_the_nonces_of_one_at_a_time() {
+    let server_id = ServerId::new(&[7, 8, 9]).unwrap();
+    for (codec, time) in [
+        (codec(3, 8, 1, KEY), at(41, 0)),
+        (codec(3, 8, 0, ServerIdProtection::ClearText), EPOCH),
+    ] {
+        // The same source, so the same permutation key and tick.
+        let make = || {
+            ConnectionIdGenerator::new(codec.clone(), server_id, at(40, 0), &mut Sequence(5))
+                .unwrap()
+        };
+        let (mut batched, mut single) = (make(), make());
+        let server_use = &[0x44][..codec.configuration().server_use_size];
+        // Part of a batch is left at the end.
+        for issued in 0..3 * BATCH_LENGTH + 3 {
+            let identifier = batched.issue(server_use, time, &mut Sequence(9)).unwrap();
+            assert_eq!(
+                &identifier[identifier.len() - server_use.len()..],
+                server_use
+            );
+            let mut nonce = [0u8; 8];
+            single
+                .nonces
+                .next(&mut nonce, time, &mut Sequence(9))
+                .unwrap();
+            assert_eq!(
+                codec.decode(&identifier).unwrap().nonce(),
+                nonce,
+                "{issued}"
+            );
+            if batched.nonces.ticks.is_none() {
+                assert_eq!(batched.remaining(time), single.remaining(time));
+            }
+        }
+        assert_eq!(
+            format!("{batched:?}").split("count: ").nth(1),
+            format!("{single:?}").split("count: ").nth(1)
+        );
+    }
+}
+
+/// Prepared identifiers wait for their tick: a clock read before it issues one at a time from the counts after them, and when that renews the tick, they are dropped, so that no identifier of an earlier tick follows one of a later.
+#[test]
+fn prepared_identifiers_wait_for_their_tick() {
+    let codec = codec(3, 8, 0, KEY);
+    let server_id = ServerId::new(&[7, 8, 9]).unwrap();
+    let mut random = Sequence(57);
+    let (mut generator, start) = started(&codec, server_id, at(40, 0), &mut random);
+    generator.nonces = NonceSequence::timed(random_key(&mut random), 4, 41, TICK_BITS, at(40, 0));
+    let mut seen = BTreeSet::new();
+    let mut ticks = Vec::new();
+    let mut issue = |generator: &mut ConnectionIdGenerator, time, random: &mut Sequence| {
+        let identifier = generator.issue(&[], time, random).unwrap();
+        let nonce = codec.decode(&identifier).unwrap().nonce().to_vec();
+        ticks.push(tick_of(&nonce, TICK_BITS));
+        assert!(seen.insert(nonce), "a nonce repeats");
+    };
+    // The first prepares eight, and issues one.
+    issue(&mut generator, start, &mut random);
+    assert_eq!(generator.prepared.length(), BATCH_LENGTH - 1);
+    // Hours back, the clock reads before the tick: the counts after the prepared ones are issued, then the tick renews.
+    let back = start - Duration::from_secs(7200);
+    for _ in 0..9 {
+        issue(&mut generator, back, &mut random);
+    }
+    assert_eq!(generator.prepared.length(), 0);
+    assert_eq!(generator.clock_behind().count, 9);
+    for _ in 0..2 * BATCH_LENGTH {
+        issue(&mut generator, at(50, 0), &mut random);
+    }
+    assert_eq!(ticks.iter().filter(|&&tick| tick == 41).count(), 9);
+    assert!(ticks[9..].iter().all(|&tick| tick > 41), "{ticks:?}");
+    assert!(ticks.is_sorted());
+}
+
+/// Prepared identifiers are dropped when the counts after them run out and renew the tick, even when the new tick waits: a reading late by less than a second.
+#[test]
+fn a_renewal_that_waits_drops_prepared_identifiers() {
+    let codec = codec(3, 8, 0, KEY);
+    let server_id = ServerId::new(&[7, 8, 9]).unwrap();
+    let mut random = Sequence(57);
+    let (mut generator, _) = started(&codec, server_id, at(40, 0), &mut random);
+    generator.nonces = NonceSequence::timed(random_key(&mut random), 4, 41, TICK_BITS, at(40, 0));
+    let mut ticks = Vec::new();
+    let mut issue = |generator: &mut ConnectionIdGenerator, time, random: &mut Sequence| {
+        let identifier = generator.issue(&[], time, random)?;
+        let nonce = codec.decode(&identifier).unwrap().nonce().to_vec();
+        ticks.push(tick_of(&nonce, TICK_BITS));
+        Ok::<_, IssueError>(())
+    };
+    issue(&mut generator, at(41, 0), &mut random).unwrap();
+    for _ in 0..BATCH_LENGTH {
+        issue(&mut generator, at(40, 500), &mut random).unwrap();
+    }
+    assert_eq!(generator.prepared.length(), BATCH_LENGTH - 1);
+    assert_eq!(
+        issue(&mut generator, at(40, 500), &mut random),
+        Err(IssueError::NotBefore(at(42, 0)))
+    );
+    assert_eq!(generator.prepared.length(), 0);
+    let _ = format!("{generator:?}");
+    issue(&mut generator, at(39, 0), &mut random).unwrap();
+    issue(&mut generator, at(41, 0), &mut random).unwrap();
+    assert_eq!(ticks[..9], [41; 9]);
+    assert!(ticks[9..].iter().all(|&tick| tick == 42), "{ticks:?}");
+}
+
+/// Random runs of readings, forward and back, and issues, on small ticks and counts, keep the generator's promises: unique nonces, ticks that never decrease, a wait only for a later time, identifiers counted as issued behind the clock exactly when their tick starts more than a second after the reading, and counts in `Debug` and `remaining` that are those issued.
+#[test]
+fn random_readings_keep_the_generators_promises() {
+    let server_id = ServerId::new(&[7, 8, 9]).unwrap();
+    for seed in 1..=3000_u64 {
+        let mut choices = Sequence(seed);
+        let mut choice = || {
+            let mut byte = [0];
+            choices.fill(&mut byte);
+            byte[0]
+        };
+        let timed = seed % 3 != 0;
+        let (nonce_size, server_use_size) = if timed {
+            (8, usize::from(choice() % 2))
+        } else {
+            (6, 1)
+        };
+        let codec = codec(3, nonce_size, server_use_size, KEY);
+        let server_use = &[0x5a][..server_use_size];
+        let bits = u32::from(choice() % 5);
+        let mut random = Sequence(seed.wrapping_mul(0x9e37_79b9) | 1);
+        let mut generator =
+            ConnectionIdGenerator::new(codec.clone(), server_id, at(40, 0), &mut random).unwrap();
+        generator.nonces = if timed {
+            NonceSequence::timed(random_key(&mut random), bits, 41, TICK_BITS, at(40, 0))
+        } else {
+            NonceSequence::new(random_key(&mut random), bits)
+        };
+        let mut time = at(40, 0);
+        let mut seen = BTreeSet::new();
+        let mut last_tick = 0;
+        // Per tick, or for all without one, those issued.
+        let mut issued: BTreeMap<u64, u64> = BTreeMap::new();
+        for _ in 0..60 {
+            let step = Duration::from_millis(250 * u64::from(choice() % 12));
+            time = if choice() % 4 == 0 {
+                time.saturating_sub(step)
+            } else {
+                time + step
+            };
+            for _ in 0..choice() % 12 {
+                let behind = generator.clock_behind().count;
+                match generator.issue(server_use, time, &mut random) {
+                    Ok(identifier) => {
+                        let nonce = codec.decode(&identifier).unwrap().nonce().to_vec();
+                        let tick = if timed { tick_of(&nonce, TICK_BITS) } else { 0 };
+                        assert!(seen.insert(nonce), "seed {seed}: a nonce repeats");
+                        assert!(tick >= last_tick, "seed {seed}: a tick decreases");
+                        last_tick = tick;
+                        // A tick not yet issued on is chosen within a second before its start, and waited for unless the reading is more than a second older.
+                        let first_on_tick = issued.get(&tick).copied().unwrap_or(0) == 0;
+                        let ahead = EPOCH + Duration::from_secs(tick);
+                        assert!(
+                            !timed
+                                || !first_on_tick
+                                || time >= ahead
+                                || ahead - time > Duration::from_secs(1),
+                            "seed {seed}: issued without waiting"
+                        );
+                        *issued.entry(tick).or_default() += 1;
+                        let start = EPOCH + Duration::from_secs(tick);
+                        let counted = generator.clock_behind().count - behind;
+                        let late = timed && start.saturating_sub(time) > Duration::from_secs(1);
+                        assert_eq!(counted, u64::from(late), "seed {seed}: behind the clock");
+                    }
+                    Err(IssueError::NotBefore(start)) => {
+                        let tick = generator.nonces.ticks.map(|ticks| ticks.tick);
+                        assert!(
+                            tick.is_some_and(|tick| start == EPOCH + Duration::from_secs(tick)
+                                && !issued.contains_key(&tick))
+                                && start > time
+                                && start - time <= Duration::from_secs(2),
+                            "seed {seed}: a wait for {start:?} at {time:?}"
+                        );
+                    }
+                    Err(IssueError::Exhausted) => assert!(
+                        !timed && issued.get(&0) == Some(&(1 << bits)),
+                        "seed {seed}: run out early"
+                    ),
+                    Err(error) => panic!("seed {seed}: {error:?}"),
+                }
+                let tick = generator.nonces.ticks.map_or(0, |ticks| ticks.tick);
+                let count = issued.get(&tick).copied().unwrap_or(0);
+                let shown = format!("{generator:?}");
+                assert!(
+                    shown.contains(&format!("count: {count},")),
+                    "seed {seed}: {shown}"
+                );
+                if !timed {
+                    assert_eq!(
+                        generator.remaining(time),
+                        Remaining::Count((1 << bits) - count)
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// SplitMix64's finaliser, which masks the tick, is the published one: the first output of SplitMix64 seeded with zero.
 #[test]
 fn the_mask_is_splitmix64() {
@@ -514,9 +752,13 @@ fn the_masked_tick_passes_the_left_half_collision_statistic() {
     ) -> ConnectionId| {
         let mut total = 0.0;
         for server in 0..SERVERS {
-            let server_id = ServerId::new(&[server]).unwrap();
-            let mut generator =
-                ConnectionIdGenerator::new(codec.clone(), server_id, EPOCH, random).unwrap();
+            // Built directly, as `new` refuses nonces this short without a tick, drawing the key it would.
+            let mut generator = ConnectionIdGenerator {
+                codec: codec.clone(),
+                server_id: ServerId::new(&[server]).unwrap(),
+                nonces: NonceSequence::new(random_key(random), 31),
+                prepared: Prepared::NONE,
+            };
             let mut buckets = [0f64; 32];
             for tick in 0..32 {
                 for _ in 0..1 << 15 {
@@ -595,7 +837,7 @@ fn instances_collide_at_the_random_permutation_rate() {
     const BITS: u32 = 12;
     const ISSUED: u64 = 64;
     const TRIALS: u32 = 400;
-    let codec = codec(3, 4, 0, ServerIdProtection::ClearText);
+    let codec = codec(3, 6, 0, ServerIdProtection::ClearText);
     let server_id = ServerId::new(&[7, 8, 9]).unwrap();
     let mut random = Sequence(0xdead_beef_cafe_f00d);
     let mut collisions = 0u32;

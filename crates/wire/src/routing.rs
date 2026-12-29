@@ -25,7 +25,7 @@ const LOW_BITS: u8 = 0x1f;
 const UNROUTABLE: u8 = 0b111;
 
 /// The largest server identifier and nonce together, in bytes, so that an identifier with its first octet fits in 20.
-const PLAINTEXT_SIZE_LIMIT: usize = 19;
+pub(crate) const PLAINTEXT_SIZE_LIMIT: usize = 19;
 
 /// One of the seven configurations a router and its servers may have in use at once, the three most significant bits of an identifier's first octet.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -91,6 +91,8 @@ pub struct RoutingConfiguration {
     /// The size of the server identifier, at least 1 byte.
     pub server_id_size: usize,
     /// The size of the nonce, at least 4 bytes; with the server identifier, at most 19.
+    ///
+    /// Nonces without a tick, of clear-text configurations or under 8 bytes, run out after `2^(8 × min(size, 8) − 1)` identifiers, and anyone can make a server issue them by sending Initial packets from spoofed addresses, so a [`ConnectionIdGenerator`](crate::ConnectionIdGenerator) refuses nonces under 6 bytes ([`GeneratorError::NonceSize`](crate::GeneratorError::NonceSize)); watch its [`remaining`](crate::ConnectionIdGenerator::remaining) nonces.
     pub nonce_size: usize,
     /// The size of the bytes a server appends for its own use, which every server of the configuration appends alike. A router that does not know it may give 0, and then reads short headers' destination identifiers as their routable prefix alone, which routes the same.
     pub server_use_size: usize,
@@ -316,8 +318,61 @@ impl ConnectionIdCodec {
         }
         let size = self.connection_id_size();
         let plaintext_end = 1 + self.plaintext_size();
+        let mut bytes = self.write_plaintext(server_id, nonce, random_bits);
+        bytes[plaintext_end..size].copy_from_slice(server_use);
+        if let Some(cipher) = &self.cipher {
+            cipher.encrypt(&mut bytes[1..plaintext_end]);
+        }
+        Some(ConnectionId::from_parts(bytes, size))
+    }
+
+    /// [`encode`](Self::encode) for `N` identifiers at once, without the server's bytes, which the caller writes after the plaintext. Their AES work runs side by side, since each identifier's blocks wait on one another, leaving the processor idle between them. The sizes are the configuration's: each nonce is the first [`nonce_size`](RoutingConfiguration::nonce_size) bytes of its array.
+    pub(crate) fn encode_batch<const N: usize>(
+        &self,
+        server_id: &ServerId,
+        nonces: &[[u8; PLAINTEXT_SIZE_LIMIT]; N],
+        random_bits: &[u8; N],
+    ) -> [[u8; ConnectionId::SIZE_LIMIT]; N] {
+        let nonce_size = self.configuration.nonce_size;
+        let plaintext_end = 1 + self.plaintext_size();
+        let mut identifiers: [[u8; ConnectionId::SIZE_LIMIT]; N] = core::array::from_fn(|index| {
+            self.write_plaintext(server_id, &nonces[index][..nonce_size], random_bits[index])
+        });
+        let Some(cipher) = &self.cipher else {
+            return identifiers;
+        };
+        if plaintext_end - 1 == 16 {
+            let mut blocks: [Array<u8, U16>; N] =
+                core::array::from_fn(|index| load(&identifiers[index][1..], 0).into());
+            cipher.aes.encrypt_blocks(&mut blocks);
+            for (identifier, block) in identifiers.iter_mut().zip(&blocks) {
+                identifier[1..plaintext_end].copy_from_slice(block);
+            }
+            return identifiers;
+        }
+        let mut halves: [(Block, Block); N] =
+            core::array::from_fn(|index| cipher.split(&identifiers[index][1..plaintext_end]));
+        cipher.aes.encrypt_with_backend(Passes::<1, 4, N> {
+            cipher,
+            halves: &mut halves,
+        });
+        for (identifier, (left, right)) in identifiers.iter_mut().zip(halves) {
+            cipher.join(left, right, &mut identifier[1..plaintext_end]);
+        }
+        identifiers
+    }
+
+    /// The first octet, then `server_id` and `nonce`, in clear text, whose sizes are the configuration's; the first octet's low bits as for [`encode`](Self::encode).
+    #[inline(always)]
+    fn write_plaintext(
+        &self,
+        server_id: &ServerId,
+        nonce: &[u8],
+        random_bits: u8,
+    ) -> [u8; ConnectionId::SIZE_LIMIT] {
+        let configuration = &self.configuration;
         let low_bits = if configuration.self_described_size {
-            (size - 1) as u8
+            (self.connection_id_size() - 1) as u8
         } else {
             random_bits & LOW_BITS
         };
@@ -326,11 +381,7 @@ impl ConnectionIdCodec {
         let (server_id_bytes, rest) = bytes[1..].split_at_mut(configuration.server_id_size);
         server_id_bytes.copy_from_slice(server_id.as_bytes());
         rest[..nonce.len()].copy_from_slice(nonce);
-        bytes[plaintext_end..size].copy_from_slice(server_use);
-        if let Some(cipher) = &self.cipher {
-            cipher.encrypt(&mut bytes[1..plaintext_end]);
-        }
-        Some(ConnectionId::from_parts(bytes, size))
+        bytes
     }
 
     /// Reads the server identifier from an identifier of this configuration, a router's work for every packet. Returns `None` if `connection_id` is shorter than the first octet and plaintext.
@@ -418,12 +469,12 @@ impl Cipher {
     /// Runs passes `FIRST` to `LAST` of the four-pass scheme, in that order, over the halves, all within one use of the AES implementation, which on some processors prepares its keys for every use.
     #[inline]
     fn run<const FIRST: u8, const LAST: u8>(&self, halves: (Block, Block)) -> (Block, Block) {
-        let mut halves = halves;
-        self.aes.encrypt_with_backend(Passes::<FIRST, LAST> {
+        let mut halves = [halves];
+        self.aes.encrypt_with_backend(Passes::<FIRST, LAST, 1> {
             cipher: self,
             halves: &mut halves,
         });
-        halves
+        halves[0]
     }
 
     /// Encrypts a plaintext of 5 to 19 bytes in place, with one AES block at 16 bytes and the four-pass scheme otherwise.
@@ -459,35 +510,43 @@ impl Cipher {
     }
 }
 
-/// Passes `FIRST` to `LAST` of the four-pass scheme, run with an AES implementation's prepared keys; constant, so that the passes unroll.
-struct Passes<'a, const FIRST: u8, const LAST: u8> {
+/// Passes `FIRST` to `LAST` of the four-pass scheme over `N` pairs of halves, run with an AES implementation's prepared keys; constant, so that the passes unroll, and each pass runs over every pair before the next, so that their AES work overlaps.
+struct Passes<'a, const FIRST: u8, const LAST: u8, const N: usize> {
     cipher: &'a Cipher,
-    halves: &'a mut (Block, Block),
+    halves: &'a mut [(Block, Block); N],
 }
 
-impl<const FIRST: u8, const LAST: u8> BlockSizeUser for Passes<'_, FIRST, LAST> {
+impl<const FIRST: u8, const LAST: u8, const N: usize> BlockSizeUser for Passes<'_, FIRST, LAST, N> {
     type BlockSize = U16;
 }
 
-impl<const FIRST: u8, const LAST: u8> BlockCipherEncClosure for Passes<'_, FIRST, LAST> {
+impl<const FIRST: u8, const LAST: u8, const N: usize> BlockCipherEncClosure
+    for Passes<'_, FIRST, LAST, N>
+{
     #[inline(always)]
     fn call<B: BlockCipherEncBackend<BlockSize = U16>>(self, backend: &B) {
         let cipher = self.cipher;
-        let (mut left, mut right) = *self.halves;
         let mut pass = FIRST;
         loop {
-            // Odd passes change the right half and even the left, in either direction.
-            if pass % 2 == 1 {
-                right = xor(right, round(backend, cipher, left, pass, cipher.right_mask));
-            } else {
-                left = xor(left, round(backend, cipher, right, pass, cipher.left_mask));
+            for (left, right) in self.halves.iter_mut() {
+                // Odd passes change the right half and even the left, in either direction.
+                if pass % 2 == 1 {
+                    *right = xor(
+                        *right,
+                        round(backend, cipher, *left, pass, cipher.right_mask),
+                    );
+                } else {
+                    *left = xor(
+                        *left,
+                        round(backend, cipher, *right, pass, cipher.left_mask),
+                    );
+                }
             }
             if pass == LAST {
                 break;
             }
             pass = if FIRST < LAST { pass + 1 } else { pass - 1 };
         }
-        *self.halves = (left, right);
     }
 }
 

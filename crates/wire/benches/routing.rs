@@ -52,17 +52,14 @@ fn route(
         ServerIdProtection::ClearText
     };
     let codec = codec(server_id_size, nonce_size, protection);
-    let mut generator = ConnectionIdGenerator::new(
-        codec.clone(),
-        ServerId::new(&[0x11; 15][..server_id_size]).unwrap(),
-        START,
-        &mut SystemRandom,
-    )
-    .unwrap();
+    // Encoded directly: a router reads the identifiers of servers whose nonces may be too short for a generator.
+    let server_id = ServerId::new(&[0x11; 15][..server_id_size]).unwrap();
+    let identifier = codec
+        .encode(&server_id, &[0x3c; 16][..nonce_size], 0x15, &[])
+        .unwrap();
     let mut codecs = ConnectionIdCodecs::new();
     codecs.insert(codec);
     // A short-header packet of a typical size.
-    let identifier = generator.issue(&[], ISSUED, &mut SystemRandom).unwrap();
     let mut packet = vec![0x41u8; 1200];
     packet[1..1 + identifier.len()].copy_from_slice(&identifier);
     let start = Instant::now();
@@ -84,10 +81,10 @@ const START: Duration = ConnectionIdGenerator::EPOCH
     .unwrap();
 const ISSUED: Duration = START.checked_add(Duration::from_secs(1)).unwrap();
 
-/// Issuing under the default configuration, whose nonces carry a tick, or under 3 + 5 bytes or in clear text, whose nonces do not.
+/// Issuing under the default configuration, whose nonces carry a tick, or under 3 + 6 bytes or in clear text, whose nonces do not.
 const ISSUE_CASES: [(&str, usize, bool); 3] = [
     ("issue", 8, true),
-    ("issue-without-tick", 5, true),
+    ("issue-without-tick", 6, true),
     ("issue-clear-text", 8, false),
 ];
 
