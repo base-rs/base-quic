@@ -89,9 +89,9 @@ struct Budget {
 }
 
 impl Budget {
-    /// Takes one at `time`, unless the second's are used; a time before the second's start counts in it.
+    /// Takes one at `time`, unless the second's are used. A time a second or more from the second's start, either way, starts another, so that one reading far ahead does not hold the window.
     fn take(&mut self, time: Duration) -> bool {
-        if time.saturating_sub(self.start) >= Duration::from_secs(1) {
+        if time.abs_diff(self.start) >= Duration::from_secs(1) {
             self.start = time;
             self.used = 0;
         }
@@ -202,7 +202,9 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
         })
     }
 
-    /// Sets how many closes with `INVALID_TOKEN` the endpoint sends a second, by its monotonic clock, dropping the Initial packets that would ask for more; zero drops them all. [`INVALID_TOKEN_CLOSE_LIMIT`] until set.
+    /// Sets how many closes with `INVALID_TOKEN` the endpoint sends a second, by its monotonic clock, dropping the Initial packets that would ask for more; zero drops them all, and [`u32::MAX`] is in effect no limit. [`INVALID_TOKEN_CLOSE_LIMIT`] until set.
+    ///
+    /// The limit is the endpoint's, not each address's, so an attacker sending as many forged tokens a second uses it up. A client whose token then fails, as after its address changed between the Retry and its next Initial packet, hears no close and waits out its handshake's idle limit instead.
     pub fn set_invalid_token_close_limit(&mut self, limit: u32) {
         self.closes.limit = limit;
     }

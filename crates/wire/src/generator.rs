@@ -51,7 +51,7 @@ const BATCH_LENGTH: usize = 8;
 ///
 /// In every case the random source passed to [`new`](Self::new) and [`issue`](Self::issue) must be unpredictable and differ for every instance; a seeded source, as in a simulation, repeats every nonce when its seed and the clock repeat.
 ///
-/// It prepares identifiers eight at a time, so that their AES work runs side by side, and issues them in order. It issues a prepared one only at a reading no earlier than the start of its tick, otherwise issuing one at a time from the counts after the prepared ones, and drops those prepared when that renews the tick. So its identifiers are those it would issue one at a time, but for the first octet's random bits, and their order within a tick.
+/// It prepares identifiers eight at a time, so that their AES work runs side by side, and issues them in order. It issues a prepared one only at a reading no earlier than the start of its tick, otherwise issuing one at a time from the counts after the prepared ones, and drops those prepared when that renews the tick. So its identifiers are those it would issue one at a time, but for the first octet's random bits and their order within a tick, and except that those dropped at a renewal are never issued, so that after readings before their tick it may renew sooner.
 ///
 /// The most significant bit of every nonce is clear: identifiers with it set are left to a router that issues them on a server's behalf, as a Retry service does. The routing design reserves it only for codepoints with Retry offload; until configurations say which those are, it is reserved on every codepoint, halving the nonce space.
 pub struct ConnectionIdGenerator {

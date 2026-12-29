@@ -162,7 +162,7 @@ impl Harness {
 
     /// Takes a close from the second's, as the endpoint does.
     fn take_close(&mut self) -> bool {
-        if self.time.monotonic - self.closes_start >= Duration::from_secs(1) {
+        if self.time.monotonic.abs_diff(self.closes_start) >= Duration::from_secs(1) {
             self.closes_start = self.time.monotonic;
             self.closes = 0;
         }

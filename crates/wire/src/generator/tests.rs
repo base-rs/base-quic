@@ -574,6 +574,16 @@ fn random_readings_keep_the_generators_promises() {
                         assert!(seen.insert(nonce), "seed {seed}: a nonce repeats");
                         assert!(tick >= last_tick, "seed {seed}: a tick decreases");
                         last_tick = tick;
+                        // A tick not yet issued on is chosen within a second before its start, and waited for unless the reading is more than a second older.
+                        let first_on_tick = issued.get(&tick).copied().unwrap_or(0) == 0;
+                        let ahead = EPOCH + Duration::from_secs(tick);
+                        assert!(
+                            !timed
+                                || !first_on_tick
+                                || time >= ahead
+                                || ahead - time > Duration::from_secs(1),
+                            "seed {seed}: issued without waiting"
+                        );
                         *issued.entry(tick).or_default() += 1;
                         let start = EPOCH + Duration::from_secs(tick);
                         let counted = generator.clock_behind().count - behind;
@@ -581,12 +591,19 @@ fn random_readings_keep_the_generators_promises() {
                         assert_eq!(counted, u64::from(late), "seed {seed}: behind the clock");
                     }
                     Err(IssueError::NotBefore(start)) => {
+                        let tick = generator.nonces.ticks.map(|ticks| ticks.tick);
                         assert!(
-                            timed && start > time,
+                            tick.is_some_and(|tick| start == EPOCH + Duration::from_secs(tick)
+                                && !issued.contains_key(&tick))
+                                && start > time
+                                && start - time <= Duration::from_secs(2),
                             "seed {seed}: a wait for {start:?} at {time:?}"
                         );
                     }
-                    Err(IssueError::Exhausted) => assert!(!timed, "seed {seed}: ticks run out"),
+                    Err(IssueError::Exhausted) => assert!(
+                        !timed && issued.get(&0) == Some(&(1 << bits)),
+                        "seed {seed}: run out early"
+                    ),
                     Err(error) => panic!("seed {seed}: {error:?}"),
                 }
                 let tick = generator.nonces.ticks.map_or(0, |ticks| ticks.tick);

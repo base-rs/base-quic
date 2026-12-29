@@ -570,7 +570,7 @@ fn closes_on_an_invalid_token() {
     assert_eq!(host.receive(&second, elsewhere, time), Outcome::Dropped);
 }
 
-/// Closes for refused tokens are limited a second by the monotonic clock: past the limit the endpoint drops the packets, until the second ends, and a time before the second's start counts in it.
+/// Closes for refused tokens are limited a second by the monotonic clock: past the limit the endpoint drops the packets, until the second ends; a time less than a second before the second's start counts in it, and one further either way starts another.
 #[test]
 fn closes_for_refused_tokens_up_to_a_limit_a_second() {
     let (connector, mut host, time) = Host::new(AddressValidation::Always);
@@ -592,11 +592,14 @@ fn closes_for_refused_tokens_up_to_a_limit_a_second() {
     closes(&mut host, at(Duration::ZERO), 3);
     closes(&mut host, at(Duration::from_millis(999)), 0);
     let before = Timestamp {
-        monotonic: time.monotonic - Duration::from_secs(1),
+        monotonic: time.monotonic - Duration::from_millis(999),
         ..time
     };
     closes(&mut host, before, 0);
     closes(&mut host, at(Duration::from_secs(1)), 3);
+    // One reading far ahead holds the window no longer than a reading back.
+    closes(&mut host, at(Duration::from_secs(100)), 3);
+    closes(&mut host, at(Duration::from_secs(2)), 3);
     host.endpoint.set_invalid_token_close_limit(0);
     closes(&mut host, at(Duration::from_secs(5)), 0);
 }
