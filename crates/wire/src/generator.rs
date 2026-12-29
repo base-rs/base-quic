@@ -142,7 +142,7 @@ impl ConnectionIdGenerator {
         self.nonces.behind
     }
 
-    /// Issues an identifier at the wall-clock `time` since the Unix epoch, which must be the clock's current reading, read while holding the generator, and never a later time such as a [`NotBefore`](IssueError::NotBefore) value: a nonce issued ahead of the clock lets an instance started after this one, within that second, share its tick. The identifier has `server_use` after the nonce; the first octet's random bits, and any nonce bytes the count and tick leave, come from `random`.
+    /// Issues an identifier at the wall-clock `time` since the Unix epoch, which must be the clock's current reading, read while holding the generator, and never a later time such as a [`NotBefore`](IssueError::NotBefore) value: a nonce issued ahead of the clock lets an instance started after this one, within that second, share its tick. The identifier has `server_use` after the nonce; the first octet's random bits, and any nonce bytes the count and tick leave, come from `random`, or for an identifier prepared in a batch, from the `random` of the call that prepared it, which matters only to a caller passing different sources.
     ///
     /// # Errors
     ///
@@ -173,10 +173,12 @@ impl ConnectionIdGenerator {
         let tick = self.nonces.ticks.map(|ticks| ticks.tick);
         let mut nonce = [0u8; 18];
         let nonce = &mut nonce[..self.codec.configuration().nonce_size];
-        self.nonces.next(nonce, time, random)?;
+        // A renewal drops them even when its tick then waits.
+        let written = self.nonces.next(nonce, time, random);
         if self.nonces.ticks.map(|ticks| ticks.tick) != tick {
             self.prepared.next = BATCH_LENGTH;
         }
+        written?;
         let mut random_bits = [0u8; 1];
         random.fill(&mut random_bits);
         let identifier = self

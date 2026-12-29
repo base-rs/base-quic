@@ -6,7 +6,7 @@
 //! The cases, each with a `direct-` baseline:
 //!
 //! - `flood`: a client's first Initial packet, without a token, answered with a Retry by an endpoint that validates addresses; directly, parsing it, issuing an identifier and writing the Retry. `flood-system` is the same with the operating system's random source, which the generator draws from for each batch of identifiers it prepares, and which has no baseline.
-//! - `invalid-token`: an Initial packet with a Retry token returned from another address, answered with a close; directly, the token's check, the Initial keys, opening the packet and sealing the close.
+//! - `invalid-token`: an Initial packet with a Retry token returned from another address, answered with a close, with no limit on closes; directly, the token's check, the Initial keys, opening the packet and sealing the close. `invalid-token-limited` is the same past the limit, dropped, and has no baseline.
 //! - `negotiate`: a long header of an unsupported version, answered with Version Negotiation.
 //! - `small`: an Initial packet in a datagram too small to start a connection, dropped.
 //! - `unknown`: a short header to an identifier routed nowhere, dropped.
@@ -228,8 +228,6 @@ fn main() {
     let mut negotiate = first.clone();
     negotiate[1..5].copy_from_slice(&0x1a2a_3a4a_u32.to_be_bytes());
     let small = first[..DATAGRAM_SIZE - 1].to_vec();
-    let mut unknown = vec![0x40; DATAGRAM_SIZE];
-    unknown[1..13].copy_from_slice(&[0x55; 12]);
 
     // Not validating: accepting, and the routes of an accepted connection.
     let (mut accepting, accept_time) = endpoint(&acceptor, AddressValidation::Never);
@@ -239,8 +237,12 @@ fn main() {
     else {
         panic!("an accepted connection");
     };
+    // Short headers to the size of the identifiers the endpoint issues.
+    let id_size = routed.local_id().len();
     let mut route = vec![0x40; DATAGRAM_SIZE];
-    route[1..13].copy_from_slice(routed.local_id());
+    route[1..1 + id_size].copy_from_slice(routed.local_id());
+    let mut unknown = vec![0x40; DATAGRAM_SIZE];
+    unknown[1..1 + id_size].fill(0x55);
     let mut routes = HashMap::new();
     routes.insert(*routed.local_id(), 0_u32);
     let mut garbage = first.clone();
@@ -259,6 +261,7 @@ fn main() {
         "flood-system",
         "invalid-token",
         "direct-invalid-token",
+        "invalid-token-limited",
         "negotiate",
         "direct-negotiate",
         "small",
@@ -307,11 +310,24 @@ fn main() {
                 let received = system.receive(&mut flood, address, system_time, &mut output);
                 assert!(matches!(received, Received::Answer(_)));
             }),
-            "invalid-token" => time(iterations, |_| {
-                buffer.copy_from_slice(&with_token);
-                let received = validating.receive(&mut buffer, elsewhere, time_now, &mut output);
-                assert!(matches!(received, Received::Answer(_)));
-            }),
+            "invalid-token" => {
+                validating.set_invalid_token_close_limit(u32::MAX);
+                time(iterations, |_| {
+                    buffer.copy_from_slice(&with_token);
+                    let received =
+                        validating.receive(&mut buffer, elsewhere, time_now, &mut output);
+                    assert!(matches!(received, Received::Answer(_)));
+                })
+            }
+            "invalid-token-limited" => {
+                validating.set_invalid_token_close_limit(0);
+                time(iterations, |_| {
+                    buffer.copy_from_slice(&with_token);
+                    let received =
+                        validating.receive(&mut buffer, elsewhere, time_now, &mut output);
+                    assert!(matches!(received, Received::Dropped));
+                })
+            }
             "direct-invalid-token" => time(iterations, |_| {
                 buffer.copy_from_slice(&with_token);
                 let Ok(Header::Long(header)) = Header::parse(black_box(&buffer), |_| None) else {
@@ -380,7 +396,8 @@ fn main() {
                 assert!(matches!(received, Received::Dropped));
             }),
             "direct-unknown" => time(iterations, |_| {
-                let Ok(Header::Short(header)) = Header::parse(black_box(&unknown), |_| Some(12))
+                let Ok(Header::Short(header)) =
+                    Header::parse(black_box(&unknown), |_| Some(id_size))
                 else {
                     panic!("a short header");
                 };
@@ -391,7 +408,7 @@ fn main() {
                 assert!(matches!(received, Received::Connection(_)));
             }),
             "direct-route" => time(iterations, |_| {
-                let Ok(Header::Short(header)) = Header::parse(black_box(&route), |_| Some(12))
+                let Ok(Header::Short(header)) = Header::parse(black_box(&route), |_| Some(id_size))
                 else {
                     panic!("a short header");
                 };

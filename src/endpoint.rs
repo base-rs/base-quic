@@ -9,7 +9,7 @@
 //!
 //! # What an attacker can make it do
 //!
-//! Anyone can send an endpoint datagrams from any address. The checks that need no keys run first, and the endpoint keeps no state for a datagram unless a client's Initial packet opens under its Initial keys, and leaves the connection more to do than drain. An answer is never larger than the datagram it answers, so none amplifies an attack on the address, and answers to Version Negotiation, packets too short to start a connection, and packets for unknown connections are never sent ([RFC 9000 §6.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-6.1), [§14.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-14.1)). With [`AddressValidation::Always`], an Initial packet without a valid token costs a Retry, and one with a token marked as a Retry token that fails costs the Initial keys and a close. With [`AddressValidation::Never`], one costs a TLS session, which the endpoint discards at once if its packet does not open, having started it before opening the packet, as the connection does; anyone can seal an Initial packet that opens, so that order costs an attacker nothing. A connection whose handshake hears nothing for ten seconds closes itself, which bounds how many an attacker keeps the endpoint holding.
+//! Anyone can send an endpoint datagrams from any address. The checks that need no keys run first, and the endpoint keeps no state for a datagram unless a client's Initial packet opens under its Initial keys, and leaves the connection more to do than drain. An answer is never larger than the datagram it answers, so none amplifies an attack on the address, and answers to Version Negotiation, packets too short to start a connection, and packets for unknown connections are never sent ([RFC 9000 §6.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-6.1), [§14.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-14.1)). With [`AddressValidation::Always`], an Initial packet without a valid token costs a Retry, and one with a token marked as a Retry token that fails costs the Initial keys and a close, up to [`INVALID_TOKEN_CLOSE_LIMIT`] a second unless set otherwise, and is dropped past it. With [`AddressValidation::Never`], one costs a TLS session, which the endpoint discards at once if its packet does not open, having started it before opening the packet, as the connection does; anyone can seal an Initial packet that opens, so that order costs an attacker nothing. A connection whose handshake hears nothing for ten seconds closes itself, so an attacker keeps the endpoint holding as many as it sends Initial packets that open in ten seconds: about a million at 100,000 a second. Under `Never`, nothing yet limits their count.
 
 use crate::TransportErrorCode;
 use crate::connection::{Connection, DATAGRAM_SIZE, State};
@@ -36,6 +36,32 @@ pub const VERSIONS: [Version; 2] = [Version::V1, Version::V2];
 
 /// The fewest bytes of a client's destination identifier in its first Initial packet ([RFC 9000 §7.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-7.2)).
 const ORIGINAL_DESTINATION_SIZE_LOWER_LIMIT: usize = 8;
+
+/// The closes with `INVALID_TOKEN` an endpoint sends a second unless [set otherwise](Endpoint::set_invalid_token_close_limit): each costs about what accepting a connection does, and anyone can forge the packets that ask for one, so past this the endpoint drops them, as [RFC 9000 §8.1.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.1.2) allows. A thousand a second is under a millisecond of work.
+pub const INVALID_TOKEN_CLOSE_LIMIT: u32 = 1000;
+
+/// Counts what an endpoint does a second, by the times it is given.
+struct Budget {
+    limit: u32,
+    used: u32,
+    /// The start of the current second.
+    start: Duration,
+}
+
+impl Budget {
+    /// Takes one at `time`, unless the second's are used; a time before the second's start counts in it.
+    fn take(&mut self, time: Duration) -> bool {
+        if time.saturating_sub(self.start) >= Duration::from_secs(1) {
+            self.start = time;
+            self.used = 0;
+        }
+        if self.used >= self.limit {
+            return false;
+        }
+        self.used += 1;
+        true
+    }
+}
 
 /// Whether an endpoint validates a client's address with a Retry before it accepts the connection ([RFC 9000 §8.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.1)).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -92,6 +118,7 @@ pub struct Endpoint<A: QuicAccept, R: RandomSource> {
     /// The two identifiers that route to each connection, its own and the one its client chose, which may be the same; `None` for a handle not in use.
     connections: Vec<Option<[ConnectionId; 2]>>,
     free: Vec<u32>,
+    closes: Budget,
 }
 
 impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
@@ -125,7 +152,17 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
             routes: HashMap::new(),
             connections: Vec::new(),
             free: Vec::new(),
+            closes: Budget {
+                limit: INVALID_TOKEN_CLOSE_LIMIT,
+                used: 0,
+                start: Duration::ZERO,
+            },
         })
+    }
+
+    /// Sets how many closes with `INVALID_TOKEN` the endpoint sends a second, by its monotonic clock, dropping the Initial packets that would ask for more; zero drops them all. [`INVALID_TOKEN_CLOSE_LIMIT`] until set.
+    pub fn set_invalid_token_close_limit(&mut self, limit: u32) {
+        self.closes.limit = limit;
     }
 
     /// The count of connections the endpoint routes to.
@@ -135,10 +172,10 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
 
     /// Takes a datagram that arrived from `address` at `time`, returning what it is for, and writing any answer into `output`; an answer is never longer than the datagram.
     ///
-    /// A datagram whose destination identifier routes to a connection goes to it, whatever it holds. A client's Initial packet in a datagram of at least [`DATAGRAM_SIZE`] bytes, to an identifier of at least 8 bytes that routes nowhere, may start a connection:
+    /// A datagram whose destination identifier routes to a connection goes to it, whatever it holds. A client's Initial packet in a datagram of at least [`DATAGRAM_SIZE`] bytes, to an identifier that routes nowhere, of at least 8 bytes unless the packet's token is valid, may start a connection:
     ///
     /// - with a Retry token this endpoint issued to the address, it does, its address validated;
-    /// - with one it issued, but that it does not accept, it is answered with a close with `INVALID_TOKEN`, if it opens ([§8.1.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.1.2));
+    /// - with one it issued, but that it does not accept, it is answered with a close with `INVALID_TOKEN`, if it opens ([§8.1.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.1.2)), up to the [limit](Self::set_invalid_token_close_limit) a second, and dropped past it;
     /// - with no token, or another server's, it is answered with a Retry under [`AddressValidation::Always`], and otherwise does.
     ///
     /// A long header of a version this endpoint does not accept, in a datagram of at least that size, is answered with Version Negotiation listing [`VERSIONS`]. Everything else is dropped.
@@ -191,6 +228,9 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
                 Ok(original_destination) => Some(original_destination),
                 Err(TokenError::Unrecognised) => None,
                 Err(TokenError::Invalid) => {
+                    if !self.closes.take(time.monotonic) {
+                        return Received::Dropped;
+                    }
                     let opened = Opened {
                         version,
                         destination,

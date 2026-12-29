@@ -557,6 +557,37 @@ fn closes_on_an_invalid_token() {
     assert_eq!(host.receive(&second, elsewhere, time), Outcome::Dropped);
 }
 
+/// Closes for refused tokens are limited a second by the monotonic clock: past the limit the endpoint drops the packets, until the second ends, and a time before the second's start counts in it.
+#[test]
+fn closes_for_refused_tokens_up_to_a_limit_a_second() {
+    let (connector, mut host, time) = Host::new(AddressValidation::Always);
+    let (_, second) = retried(&connector, &mut host, time);
+    let elsewhere = SocketAddr::from((Ipv4Addr::LOCALHOST, 50_001));
+    let at = |offset: Duration| Timestamp {
+        monotonic: time.monotonic + offset,
+        ..time
+    };
+    let closes = |host: &mut Host, time, count| {
+        for _ in 0..count {
+            let received = host.receive(&second, elsewhere, time);
+            assert!(matches!(received, Outcome::Answer(_)), "{received:?}");
+        }
+        assert_eq!(host.receive(&second, elsewhere, time), Outcome::Dropped);
+    };
+    assert_eq!(INVALID_TOKEN_CLOSE_LIMIT, 1000);
+    host.endpoint.set_invalid_token_close_limit(3);
+    closes(&mut host, at(Duration::ZERO), 3);
+    closes(&mut host, at(Duration::from_millis(999)), 0);
+    let before = Timestamp {
+        monotonic: time.monotonic - Duration::from_secs(1),
+        ..time
+    };
+    closes(&mut host, before, 0);
+    closes(&mut host, at(Duration::from_secs(1)), 3);
+    host.endpoint.set_invalid_token_close_limit(0);
+    closes(&mut host, at(Duration::from_secs(5)), 0);
+}
+
 #[test]
 fn drops_what_starts_no_connection() {
     let (connector, mut host, time) = Host::new(AddressValidation::Always);

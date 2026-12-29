@@ -22,7 +22,9 @@ mod session;
 
 use base_quic::TransportErrorCode;
 use base_quic::connection::{Connection, DATAGRAM_SIZE, State};
-use base_quic::endpoint::{AddressValidation, Endpoint, Handle, Received, Timestamp, VERSIONS};
+use base_quic::endpoint::{
+    AddressValidation, Endpoint, Handle, INVALID_TOKEN_CLOSE_LIMIT, Received, Timestamp, VERSIONS,
+};
 use base_quic::frame::Frame;
 use base_quic::protection::{self, tls_version};
 use base_quic::retry::{RetryTokens, verify};
@@ -127,9 +129,49 @@ struct Harness {
     issued: Vec<Issued>,
     /// Identifiers to aim packets at: those routed, and Retries' sources.
     known: Vec<Vec<u8>>,
+    /// The closes for refused tokens the endpoint sends a second, those sent in the current second, and its start.
+    close_limit: u32,
+    closes: u32,
+    closes_start: Duration,
 }
 
 impl Harness {
+    /// Whether the endpoint refuses the token of a client's Initial packet in `datagram` from `address`, as one marked as a Retry token that is not valid.
+    fn refuses(&self, datagram: &[u8], address: usize) -> bool {
+        let Ok(Header::Long(header)) = Header::parse(datagram, |_| None) else {
+            return false;
+        };
+        if datagram.len() < DATAGRAM_SIZE || tls_version(header.version()).is_none() {
+            return false;
+        }
+        let Ok(packet) = LongPacket::parse(header) else {
+            return false;
+        };
+        let token = packet.token();
+        packet.packet_type() == LongPacketType::Initial
+            && is_marked(token)
+            && !self.issued.iter().any(|issued| {
+                issued.token == token
+                    && issued.address == address
+                    && issued.version == header.version()
+                    && issued.retry_source == header.destination()
+                    && self.time.monotonic - issued.time < LIFETIME
+            })
+    }
+
+    /// Takes a close from the second's, as the endpoint does.
+    fn take_close(&mut self) -> bool {
+        if self.time.monotonic - self.closes_start >= Duration::from_secs(1) {
+            self.closes_start = self.time.monotonic;
+            self.closes = 0;
+        }
+        if self.closes == self.close_limit {
+            return false;
+        }
+        self.closes += 1;
+        true
+    }
+
     fn receive(&mut self, datagram: &[u8], address: usize, expected: Expected) {
         let header = Header::parse(datagram, |_| Some(IDENTIFIER_SIZE)).ok();
         let routed = header.and_then(|header| {
@@ -139,6 +181,13 @@ impl Harness {
             };
             self.routes.get(destination).copied()
         });
+        // Past the limit, a packet that would be answered with a close, or found not to open, is dropped before either.
+        let expected = if routed.is_none() && self.refuses(datagram, address) && !self.take_close()
+        {
+            Expected::Dropped
+        } else {
+            expected
+        };
         let mut buffer = datagram.to_vec();
         let mut output = [0; DATAGRAM_SIZE];
         let outcome =
@@ -181,19 +230,25 @@ impl Harness {
                 let packet =
                     LongPacket::parse(header).expect("accepted a long packet that does not parse");
                 assert_eq!(packet.packet_type(), LongPacketType::Initial);
-                assert!(datagram.len() >= DATAGRAM_SIZE && header.destination().len() >= 8);
+                assert!(datagram.len() >= DATAGRAM_SIZE);
                 assert!(!self.handles.contains(&handle), "a handle given twice");
                 let local_id = connection.local_id().to_vec();
+                let time = self.time.monotonic;
+                let validated = self.issued.iter().any(|issued| {
+                    issued.token == packet.token()
+                        && issued.retry_source == header.destination()
+                        && issued.address == address
+                        && issued.version == header.version()
+                        && time - issued.time < LIFETIME
+                });
+                // A Retry's identifier may be shorter than a client may choose.
+                assert!(
+                    validated || header.destination().len() >= 8,
+                    "accepted a client's identifier of under 8 bytes"
+                );
                 if self.validation == AddressValidation::Always {
-                    let time = self.time.monotonic;
                     assert!(
-                        self.issued
-                            .iter()
-                            .any(|issued| issued.token == packet.token()
-                                && issued.retry_source == header.destination()
-                                && issued.address == address
-                                && issued.version == header.version()
-                                && time - issued.time < LIFETIME),
+                        validated,
                         "accepted without a valid token from a Retry to its identifier"
                     );
                     assert_eq!(local_id, header.destination());
@@ -509,7 +564,9 @@ fuzz_target!(|data: &[u8]| {
         panic!("a generator waits for its first tick");
     };
     let early = first & 2 == 2;
-    let endpoint = Endpoint::new(
+    // Small limits on closes, so that inputs reach both sides of them.
+    let close_limit = [0, 1, 3, INVALID_TOKEN_CLOSE_LIMIT][usize::from(first >> 2 & 3)];
+    let mut endpoint = Endpoint::new(
         tokens,
         generator,
         random,
@@ -518,6 +575,7 @@ fuzz_target!(|data: &[u8]| {
         &[],
     )
     .unwrap();
+    endpoint.set_invalid_token_close_limit(close_limit);
     let mut harness = Harness {
         endpoint,
         validation,
@@ -536,6 +594,9 @@ fuzz_target!(|data: &[u8]| {
         removed: Vec::new(),
         issued: Vec::new(),
         known: Vec::new(),
+        close_limit,
+        closes: 0,
+        closes_start: Duration::ZERO,
     };
     while let Some(operation) = input.byte() {
         let done = match operation % 6 {
