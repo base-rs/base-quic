@@ -10,8 +10,23 @@ use base_endpoint::tls::{Acceptor, Configuration, Connector, Identity, TrustStor
 
 /// A client and a server of the default provider, the client trusting the server's self-signed certificate for `localhost`.
 pub(crate) fn providers() -> (Connector, Acceptor) {
-    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-    let (certificate, key) = (generated.cert.pem(), generated.signing_key.serialize_pem());
+    providers_for(vec!["localhost".to_owned()])
+}
+
+/// A client and a server of the default provider, the client trusting the server's self-signed certificate for `names`, which make it as large as a test needs.
+pub(crate) fn providers_for(names: Vec<String>) -> (Connector, Acceptor) {
+    let (certificate, key) = certificate(names);
+    providers_of(&certificate, &key)
+}
+
+/// A self-signed certificate for `names` and its private key, in PEM.
+pub(crate) fn certificate(names: Vec<String>) -> (String, String) {
+    let generated = rcgen::generate_simple_self_signed(names).unwrap();
+    (generated.cert.pem(), generated.signing_key.serialize_pem())
+}
+
+/// A client and a server of the default provider, the server with `certificate` and `key` in PEM, which the client trusts.
+pub(crate) fn providers_of(certificate: &str, key: &str) -> (Connector, Acceptor) {
     let identity = Identity::parse_pem(certificate.as_bytes(), key.as_bytes()).unwrap();
     let acceptor = Acceptor::new(&Configuration::new().with_identity(identity)).unwrap();
     let trust_store = TrustStore::parse_pem(certificate.as_bytes()).unwrap();

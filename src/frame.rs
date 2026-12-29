@@ -923,6 +923,12 @@ impl<'a> Frames<'a> {
     pub fn new(payload: &'a [u8]) -> Self {
         Self { input: payload }
     }
+
+    /// What is left to read: the next frame first, whose type a receiver reads from it to report an error the frame causes, as [`Frame::frame_type`] cannot for frames whose type has bits the frame does not keep.
+    #[inline]
+    pub fn remaining(&self) -> &'a [u8] {
+        self.input
+    }
 }
 
 impl<'a> Iterator for Frames<'a> {

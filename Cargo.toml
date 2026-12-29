@@ -21,6 +21,10 @@ base-endpoint.workspace = true
 base-endpoint = { workspace = true, features = ["rustls"] }
 # Certificates for the handshake tests, made as base-endpoint's tests make them, so that no private key is committed or packaged.
 rcgen = { version = "0.14.7", default-features = false, features = ["aws_lc_rs", "pem"] }
+# A connection of another implementation to complete handshakes with, as base-endpoint's tests use, through its sans-I/O endpoint; rustls and bytes for its configuration and datagrams. Name no other crypto provider feature of rustls, since with two in one build its configuration builders panic.
+quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-aws-lc-rs"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
+bytes = "1.11"
 
 [features]
 default = ["getrandom"]
@@ -29,6 +33,10 @@ getrandom = ["base-quic-wire/getrandom"]
 
 [[bench]]
 name = "ack"
+harness = false
+
+[[bench]]
+name = "connection"
 harness = false
 
 [[bench]]
