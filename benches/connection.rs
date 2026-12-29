@@ -3,24 +3,19 @@
 
 //! Times a connection's steady state per 1-RTT packet, through [`base_quic::connection`]: a client writing a packet with a PING frame, which [`Connection::ping`] asks for; a server reading such packets and writing an ACK-only packet after every second, as RFC 9000 §13.2.2 suggests; and the client reading those ACK-only packets. Each is timed against the same packets written and read directly with [`base_quic::wire`], [`base_quic::frame`], [`base_quic::ack`] and [`base_quic::crypto`], so that the difference is what the connection adds.
 //!
-//! The connections complete a handshake with the default provider; the direct cases use its AES-128-GCM keys, as 1-RTT packets of the default suite do, through a session that gives Initial keys as 1-RTT keys. Run with `cargo bench -p base-quic --bench connection -- <case> <iterations>` to measure one case, for example under `perf stat -e instructions`; with no arguments every case runs and reports nanoseconds per packet. Reading cases read packets written before the timing starts.
+//! Both complete a handshake with the default provider, which negotiates its first suite, AES-256-GCM: the connections with each other, the direct endpoints by passing their CRYPTO data from one [`Crypto`] to the other. Run with `cargo bench -p base-quic --bench connection -- <case> <iterations>` to measure one case, for example under `perf stat -e instructions`; with no arguments every case runs and reports nanoseconds per packet. Reading cases read packets written before the timing starts.
 
-use base_endpoint::tls::{
-    Acceptor, Configuration, Connector, Identity, TlsSession, TrustStore, Verification,
-};
+use base_endpoint::tls::{Acceptor, Configuration, Connector, Identity, TrustStore};
 use base_quic::ack::ReceivedPackets;
 use base_quic::connection::{Connection, DATAGRAM_SIZE};
 use base_quic::crypto::Crypto;
 use base_quic::frame::{Frame, Frames, PacketKind};
 use base_quic::protection::TAG_SIZE;
-use base_quic::tls::{
-    KeyChange, Keys, Level, PacketKeys, QuicConnect, QuicConnection, QuicHeaderKey, QuicPacketKey,
-    QuicSession,
-};
+use base_quic::tls::{Level, QuicAccept, QuicConnect, QuicConnection, QuicSession};
 use base_quic::transport_parameters::{Role, TransportParameters};
 use base_quic::wire::{ConnectionId, Header, PacketNumber, ShortHeaderFields, Version};
+use std::collections::VecDeque;
 use std::hint::black_box;
-use std::io;
 use std::time::{Duration, Instant};
 
 const TIME: Duration = Duration::from_secs(1);
@@ -30,14 +25,20 @@ type Peer = Connection<QuicConnection>;
 /// A case's name, its count of packets, and what it does with each.
 type Case<'a> = (&'a str, u64, &'a mut dyn FnMut(u64));
 
-/// A client and a server of the default provider that completed their handshake, and have nothing left to send.
-fn established() -> (Peer, Peer) {
+/// A client and a server of the default provider, the client trusting the server's self-signed certificate.
+fn providers() -> (Connector, Acceptor) {
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let (certificate, key) = (generated.cert.pem(), generated.signing_key.serialize_pem());
     let identity = Identity::parse_pem(certificate.as_bytes(), key.as_bytes()).unwrap();
     let acceptor = Acceptor::new(&Configuration::new().with_identity(identity)).unwrap();
     let trust_store = TrustStore::parse_pem(certificate.as_bytes()).unwrap();
     let connector = Connector::new(&Configuration::new().with_trust_store(trust_store)).unwrap();
+    (connector, acceptor)
+}
+
+/// A client and a server of the default provider that completed their handshake, and have nothing left to send.
+fn established() -> (Peer, Peer) {
+    let (connector, acceptor) = providers();
     let parameters = TransportParameters::default();
     let id = |byte| ConnectionId::new(&[byte; 8]).unwrap();
     let mut client = Connection::connect(
@@ -82,92 +83,60 @@ fn flush(peer: &mut Peer) -> Vec<Vec<u8>> {
     datagrams
 }
 
-/// A session that yields 1-RTT keys at once: the client's Initial keys for both directions, so that what one endpoint seals, another opens.
-struct Session(Connector);
-
-impl Session {
-    fn keys(&self) -> Keys<QuicPacketKey, QuicHeaderKey> {
-        let keys = || {
-            self.0
-                .initial_keys(base_quic::tls::Version::V1, &[1; 8])
-                .unwrap()
-                .local
-        };
-        Keys {
-            local: keys(),
-            remote: keys(),
-        }
-    }
-}
-
-impl TlsSession for Session {
-    fn negotiated_protocol(&self) -> Option<&[u8]> {
-        None
-    }
-
-    fn peer_certificates(&self) -> impl ExactSizeIterator<Item = &[u8]> + Send {
-        std::iter::empty()
-    }
-}
-
-impl QuicSession for Session {
-    type PacketKey = QuicPacketKey;
-    type HeaderKey = QuicHeaderKey;
-
-    fn read_handshake(&mut self, _level: Level, _data: &[u8]) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn write_handshake(
-        &mut self,
-        _output: &mut Vec<u8>,
-    ) -> Option<KeyChange<QuicPacketKey, QuicHeaderKey>> {
-        Some(KeyChange::OneRtt(self.keys()))
-    }
-
-    fn is_handshaking(&self) -> bool {
-        false
-    }
-
-    fn alert(&self) -> Option<u8> {
-        None
-    }
-
-    fn peer_transport_parameters(&self) -> Option<&[u8]> {
-        None
-    }
-
-    fn next_packet_keys(&mut self) -> Option<PacketKeys<QuicPacketKey>> {
-        let keys = self.keys();
-        Some(PacketKeys {
-            local: keys.local.packet,
-            remote: keys.remote.packet,
-        })
-    }
-}
-
 /// An endpoint that writes and reads 1-RTT packets directly: its keys, the packets it received, its next packet number and the largest the peer acknowledged.
 struct Direct {
-    crypto: Crypto<Session>,
+    crypto: Crypto<QuicConnection>,
     received: ReceivedPackets,
     next: u64,
     largest_acknowledged: Option<PacketNumber>,
 }
 
 impl Direct {
-    fn new() -> Self {
-        let connector =
-            Connector::new(&Configuration::new().with_verification(Verification::None)).unwrap();
-        let session = Session(connector);
-        let initial = session.keys();
-        let mut crypto = Crypto::new(Role::Client, session, initial);
-        crypto.write_handshake(&mut Vec::new()).unwrap().unwrap();
-        Self {
+    /// A client and a server whose handshake completed and is confirmed, without packets: each takes the CRYPTO data the other writes, as it is written.
+    fn pair() -> (Self, Self) {
+        let (connector, acceptor) = providers();
+        let version = base_quic::tls::Version::V1;
+        let mut parameters = [0; 64];
+        let size = TransportParameters::default()
+            .encode(&mut parameters)
+            .unwrap();
+        let parameters = &parameters[..size];
+        let identifier = [2; 8];
+        let mut client = Crypto::new(
+            Role::Client,
+            connector.connect("localhost", version, parameters).unwrap(),
+            connector.initial_keys(version, &identifier).unwrap(),
+        );
+        let mut server = Crypto::new(
+            Role::Server,
+            acceptor.accept(version, parameters).unwrap(),
+            acceptor.initial_keys(version, &identifier).unwrap(),
+        );
+        // Each reads what the other wrote, in order, and writes after each piece, as a connection does after each packet: a session gives the next level's keys only when it writes, and a client could not open a Handshake packet before.
+        let mut output = Vec::new();
+        let mut written = VecDeque::new();
+        let mut write =
+            |crypto: &mut Crypto<QuicConnection>, to_server, written: &mut VecDeque<_>| {
+                while let Some(data) = crypto.write_handshake(&mut output).unwrap() {
+                    written.push_back((to_server, data, output.clone()));
+                    output.clear();
+                }
+            };
+        write(&mut client, true, &mut written);
+        while let Some((to_server, data, bytes)) = written.pop_front() {
+            let to = if to_server { &mut server } else { &mut client };
+            to.receive_crypto(data.level, data.offset, &bytes).unwrap();
+            write(to, !to_server, &mut written);
+        }
+        assert!(!client.session().is_handshaking() && server.is_confirmed());
+        client.confirm_handshake();
+        let direct = |crypto| Self {
             crypto,
             received: ReceivedPackets::new(),
             next: 0,
             largest_acknowledged: None,
-        }
+        };
+        (direct(client), direct(server))
     }
 
     /// Writes a 1-RTT packet with a PING frame, or with an ACK frame if `ack`, as a connection does: padded to the sample's end and sealed.
@@ -298,14 +267,20 @@ fn main() {
             }
         }
     }
-    // Direct endpoints share their keys, so that any opens what another sealed.
-    let (mut direct_sender, mut direct_reader) = (Direct::new(), Direct::new());
-    let (mut direct_acknowledged, mut direct_acknowledging) = (Direct::new(), Direct::new());
+    // The direct endpoints, in pairs the same way.
+    let (mut direct_sender, _) = Direct::pair();
+    let (mut direct_pinging, mut direct_reader) = Direct::pair();
+    let (mut direct_acknowledged, mut direct_acknowledging) = Direct::pair();
     let (mut direct_pings, mut direct_acks) = (Vec::new(), Vec::new());
-    if selected("direct-receive") || selected("direct-receive-ack") {
+    if selected("direct-receive") {
+        for _ in 0..iterations {
+            let size = direct_pinging.write(&mut output, false);
+            direct_pings.push(output[..size].to_vec());
+        }
+    }
+    if selected("direct-receive-ack") {
         for iteration in 0..iterations {
             let size = direct_acknowledged.write(&mut output, false);
-            direct_pings.push(output[..size].to_vec());
             direct_acknowledging.read(&mut output[..size]);
             if iteration % 2 == 1 {
                 let size = direct_acknowledging.write(&mut output, true);

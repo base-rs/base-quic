@@ -1223,6 +1223,24 @@ fn an_ack_may_acknowledge_only_packets_sent() {
 }
 
 #[test]
+fn a_ping_waits_for_a_1rtt_packet() {
+    let (connector, _) = providers();
+    let mut client = Connection::connect(
+        &connector,
+        "localhost",
+        Version::V1,
+        &TransportParameters::default(),
+        id(1),
+        id(ORIGINAL_DESTINATION),
+        TIME,
+    )
+    .unwrap();
+    client.ping();
+    assert!(!flush(&mut client, TIME).is_empty());
+    assert!(client.ping_pending);
+}
+
+#[test]
 fn a_ping_is_acknowledged_and_restarts_the_idle_timeout_once() {
     let (connector, acceptor) = providers();
     let parameters = TransportParameters {
