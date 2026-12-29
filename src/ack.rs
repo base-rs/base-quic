@@ -152,7 +152,7 @@ impl ReceivedPackets {
         if !ack_eliciting {
             return;
         }
-        // Acknowledge at once a packet that arrives out of order, or after a gap, so that its sender detects losses sooner (§13.2.1). Packets are missing between the largest ack-eliciting one and this one exactly when the range that holds this one starts above the packet after that one, whether or not that one was since forgotten; a packet in no range, below the floor or forgotten at once, counts as after a gap. The first ack-eliciting packet of a space counts as following one numbered −1, since every space starts at 0, so that it too is acknowledged at once after a gap.
+        // Acknowledge at once a packet that arrives out of order, or after a gap, so that its sender detects losses sooner (§13.2.1). Packets are missing between the largest ack-eliciting one and this one when the range that holds this one starts above the packet after that one. That is exact while that packet is kept, or is the highest forgotten; packets forgotten above it count as missing, which only acknowledges sooner, as does a packet in no range, below the floor or forgotten at once. The first ack-eliciting packet of a space counts as following one numbered −1, since every space starts at 0, so that it too is acknowledged at once after a gap.
         let reordered = match self.largest_ack_eliciting {
             Some(largest) if value < largest => true,
             Some(largest) => start.is_none_or(|start| start > largest + 1),

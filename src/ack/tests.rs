@@ -230,7 +230,7 @@ fn an_acknowledgment_is_due_at_once_after_a_gap_or_reordering() {
     ack(&mut packets, TIME);
     packets.insert(number(2 * limit + 1), true, TIME);
     assert_eq!(packets.ack_deadline(DELAY), Some(TIME + DELAY));
-    // And after the packet that follows it, missing: one is.
+    // One past the packet after it, with that one missing: a gap.
     let mut packets = received([0]);
     for index in 1..=limit {
         packets.insert(number(2 * index + 1), false, TIME);
@@ -330,6 +330,7 @@ fn an_ack_that_leaves_out_a_range_waiting_leaves_the_acknowledgment_due() {
     assert!(packets.has_unacknowledged());
     // Sending another frame with nothing waiting changes nothing.
     ack(&mut packets, TIME);
+    let encoding = packets.encode_ack(&mut output, TIME, 3).unwrap();
     packets.on_ack_sent(encoding);
     assert!(!packets.has_unacknowledged());
 }
