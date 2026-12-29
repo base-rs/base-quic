@@ -242,7 +242,7 @@ impl Harness {
                         && issued.version == header.version()
                         && time - issued.time < LIFETIME
                 });
-                // A Retry's identifier may be shorter than a client may choose.
+                // An identifier the client chose must be at least 8 bytes; a validated one is the endpoint's.
                 assert!(
                     validated || header.destination().len() >= 8,
                     "accepted a client's identifier of under 8 bytes"

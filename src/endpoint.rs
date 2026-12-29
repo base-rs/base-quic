@@ -63,7 +63,7 @@ impl RetryIds {
         }
     }
 
-    /// The next, which is never the client's `destination` ([RFC 9000 §17.2.5.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2.5.1)).
+    /// The next, which is never the client's `destination` ([RFC 9000 §17.2.5.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2.5.1)). One may equal an identifier already routed, by a chance of about 2⁻⁸⁸ a pair, which no one without the key can aim for: the client's Initial packets then go to that connection, which derives the same Initial keys, so they open there and may close it. At that chance it is harmless, but it is why the identifiers are not shorter.
     #[inline]
     fn next(&mut self, destination: &[u8]) -> ConnectionId {
         self.count += 1;
@@ -290,7 +290,7 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
                 }
             }
         };
-        // An identifier the client chose must be at least 8 bytes (§7.2), unlike one this endpoint issued for a Retry, which the token authenticates.
+        // An identifier the client chose must be at least 8 bytes (§7.2); a validated one is this endpoint's, which the token authenticates.
         if original_destination.is_none()
             && destination.len() < ORIGINAL_DESTINATION_SIZE_LOWER_LIMIT
         {
