@@ -243,12 +243,12 @@ fn a_server_sends_at_most_three_times_what_it_received_until_the_address_is_vali
     let (connector, acceptor) = providers_for(names);
     let defaults = TransportParameters::default();
     let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
-    // Before anything else arrives, the server sends exactly up to its limit, and then waits, setting no deadline.
+    // Before anything else arrives, the server sends exactly up to its limit, and then waits, setting no deadline but the handshake's idle limit.
     let flight = flush(&mut server, TIME);
     let sent: usize = flight.iter().map(Vec::len).sum();
     assert_eq!(sent as u64, 3 * server.received_size);
     assert!(server.is_amplification_limited());
-    assert_eq!(server.deadline(), None);
+    assert_eq!(server.deadline(), Some(TIME + HANDSHAKE_IDLE_TIMEOUT_LIMIT));
     for mut datagram in flight {
         client.receive(&mut datagram, TIME);
     }
@@ -485,6 +485,42 @@ fn an_idle_timeout_is_at_least_three_probe_timeouts() {
     // From the last packet the client processed: the server's HANDSHAKE_DONE, before the delayed acknowledgment it sent.
     assert!(time > TIME);
     assert_eq!(client.deadline(), Some(TIME + 3 * CONFIRMED_PROBE_TIMEOUT));
+}
+
+/// Until its handshake is confirmed, a connection waits at most ten seconds for a packet, with no idle timeout or a longer one, so that a server forgets a client that vanished, or that an attacker forged; once it is confirmed, the idle timeouts alone apply.
+#[test]
+fn a_handshake_waits_at_most_ten_seconds_for_a_packet() {
+    let (connector, acceptor) = providers();
+    let defaults = TransportParameters::default();
+    let long = TransportParameters {
+        max_idle_timeout: 60_000,
+        ..defaults
+    };
+    for (client_parameters, server_parameters) in [(&defaults, &defaults), (&long, &long)] {
+        let (client, mut server) =
+            start(&connector, &acceptor, client_parameters, server_parameters);
+        // The client's first flight reached the server, which answers, and hears nothing more.
+        flush(&mut server, TIME);
+        let deadline = TIME + Duration::from_secs(10);
+        assert_eq!(server.deadline(), Some(deadline));
+        server.on_deadline(deadline - Duration::from_millis(1));
+        assert_eq!(server.state(), State::Handshaking);
+        server.on_deadline(deadline);
+        assert_eq!(server.state(), State::Closed);
+        assert_eq!(server.error(), Some(&ConnectionError::IdleTimeout));
+        assert!(flush(&mut server, deadline).is_empty());
+        // Nor does a client wait longer for a server.
+        assert!(client.deadline().is_some_and(|time| time <= deadline));
+    }
+    // Confirmed, the longer idle timeout applies.
+    let (mut client, mut server) = start(&connector, &acceptor, &long, &long);
+    let (_, time) = exchange(&mut client, &mut server, TIME);
+    assert!(server.is_handshake_confirmed());
+    assert!(
+        server
+            .deadline()
+            .is_some_and(|deadline| deadline >= time + Duration::from_secs(59))
+    );
 }
 
 /// A datagram holding a packet that `from` seals at `level` with the next packet number, 4 bytes long, and `payload` as its plaintext, padded to 1200 bytes if Initial; `flip` is XORed into its first octet before protection.

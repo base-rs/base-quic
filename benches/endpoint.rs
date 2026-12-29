@@ -5,16 +5,16 @@
 //!
 //! The cases, each with a `direct-` baseline:
 //!
-//! - `flood`: a client's first Initial packet, without a token, answered with a Retry by an endpoint that validates addresses; directly, parsing it, issuing an identifier and writing the Retry. `flood-system` is the same with the operating system's random source, which the generator draws from for each identifier, and which has no baseline.
+//! - `flood`: a client's first Initial packet, without a token, answered with a Retry by an endpoint that validates addresses; directly, parsing it, issuing an identifier and writing the Retry. `flood-system` is the same with the operating system's random source, which the generator draws from for each batch of identifiers it prepares, and which has no baseline.
 //! - `invalid-token`: an Initial packet with a Retry token returned from another address, answered with a close; directly, the token's check, the Initial keys, opening the packet and sealing the close.
 //! - `negotiate`: a long header of an unsupported version, answered with Version Negotiation.
 //! - `small`: an Initial packet in a datagram too small to start a connection, dropped.
 //! - `unknown`: a short header to an identifier routed nowhere, dropped.
 //! - `route`: a short header routed to its connection; directly, parsing it and a map lookup.
 //! - `accept`: a client's first Initial packet accepted by an endpoint that does not validate addresses, after which the connection is removed and discarded; directly, issuing an identifier, the connection's start and its first datagram.
-//! - `accept-garbage`: the same with the packet's tag altered, so that it does not open.
+//! - `accept-garbage`: the same with the packet's tag altered, so that it does not open. The baseline does what the endpoint does, starting the session before opening the packet; opening first would save the session for packets that do not open, but not for those an attacker seals, which anyone can.
 //!
-//! Run with `cargo bench -p base-quic --bench endpoint -- <case> <iterations>` to measure one case, for example under `perf stat -e instructions`; with no arguments every case runs and reports nanoseconds per datagram. The `accept` cases run a hundredth of the iterations.
+//! Run with `cargo bench -p base-quic --bench endpoint -- <case> <iterations>` to measure one case, for example under `perf stat -e instructions`; with no arguments every case runs and reports nanoseconds per datagram. The `accept` cases run a hundredth of the iterations. Cases run in one process disturb one another's caches and allocator, so for figures to compare, run each alone.
 
 use base_endpoint::tls::{Acceptor, Configuration, Connector, Identity, Verification};
 use base_quic::connection::{Connection, DATAGRAM_SIZE};

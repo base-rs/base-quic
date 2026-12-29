@@ -38,6 +38,9 @@ pub const DATAGRAM_SIZE: usize = MINIMUM_INITIAL_DATAGRAM_SIZE;
 /// The probe timeout before any round trip is measured: RFC 9002's initial RTT of 333 ms and four times half of it ([§6.2.2](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2.2)), until loss recovery measures its own.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(999);
 
+/// The longest a connection waits for a packet before its handshake is confirmed, whatever the idle timeouts, so that a peer that stops part-way, or never existed, as when an attacker forges a client's first Initial packet, is forgotten; msquic's default.
+const HANDSHAKE_IDLE_TIMEOUT_LIMIT: Duration = Duration::from_secs(10);
+
 /// The size of the transport parameters a connection sends at most, well above what their fields take.
 const PARAMETERS_SIZE_LIMIT: usize = 1024;
 
@@ -83,7 +86,7 @@ pub enum ConnectionError {
     Local(Close),
     /// The peer closed it, sending this.
     Remote(Close),
-    /// Nothing arrived for the idle timeout ([RFC 9000 §10.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-10.1)).
+    /// Nothing arrived for the idle timeout ([RFC 9000 §10.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-10.1)), or for ten seconds before the handshake was confirmed, whatever the idle timeouts.
     IdleTimeout,
     /// The server answered a client with Version Negotiation that did not list the client's version ([RFC 9000 §6.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-6.2)). The versions it listed are in that datagram, which [`VersionNegotiation::parse`] reads.
     VersionNegotiation,
@@ -867,7 +870,7 @@ impl<S: QuicSession> Connection<S> {
         PROBE_TIMEOUT + Duration::from_millis(max_ack_delay)
     }
 
-    /// When the idle timeout ends: the smaller of the two endpoints' that is not zero, and at least three probe timeouts, from the last packet processed or the first ack-eliciting packet sent after it (§10.1); `None` if neither has one.
+    /// When the idle timeout ends: the smaller of the two endpoints' that is not zero, and at least three probe timeouts, from the last packet processed or the first ack-eliciting packet sent after it (§10.1); `None` if neither has one. Until the handshake is confirmed, it is at most [`HANDSHAKE_IDLE_TIMEOUT_LIMIT`], even without one.
     fn idle_deadline(&self) -> Option<Duration> {
         let local = self.local_parameters.max_idle_timeout;
         let peer = self
@@ -875,11 +878,18 @@ impl<S: QuicSession> Connection<S> {
             .as_ref()
             .map_or(0, |parameters| parameters.max_idle_timeout);
         let timeout = match (local, peer) {
-            (0, 0) => return None,
-            (0, timeout) | (timeout, 0) => timeout,
-            (local, peer) => local.min(peer),
+            (0, 0) => None,
+            (0, timeout) | (timeout, 0) => Some(timeout),
+            (local, peer) => Some(local.min(peer)),
+        }
+        .map(|timeout| Duration::from_millis(timeout).max(3 * self.probe_timeout()));
+        let timeout = if self.crypto.is_confirmed() {
+            timeout?
+        } else {
+            timeout.map_or(HANDSHAKE_IDLE_TIMEOUT_LIMIT, |timeout| {
+                timeout.min(HANDSHAKE_IDLE_TIMEOUT_LIMIT)
+            })
         };
-        let timeout = Duration::from_millis(timeout).max(3 * self.probe_timeout());
         Some(self.idle_start.saturating_add(timeout))
     }
 

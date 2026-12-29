@@ -426,7 +426,8 @@ fn batches_issue_the_nonces_of_one_at_a_time() {
         };
         let (mut batched, mut single) = (make(), make());
         let server_use = &[0x44][..codec.configuration().server_use_size];
-        for issued in 0..3 * BATCH_LENGTH {
+        // Part of a batch is left at the end.
+        for issued in 0..3 * BATCH_LENGTH + 3 {
             let identifier = batched.issue(server_use, time, &mut Sequence(9)).unwrap();
             assert_eq!(
                 &identifier[identifier.len() - server_use.len()..],

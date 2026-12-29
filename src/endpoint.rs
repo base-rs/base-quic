@@ -9,10 +9,10 @@
 //!
 //! # What an attacker can make it do
 //!
-//! Anyone can send an endpoint datagrams from any address. The checks run cheapest first, and the endpoint keeps no state for a datagram until a client's Initial packet opens under its Initial keys. An answer is never larger than the datagram it answers, so none amplifies an attack on the address, and answers to Version Negotiation, packets too short to start a connection, and packets for unknown connections are never sent ([RFC 9000 §6.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-6.1), [§14.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-14.1)). With [`AddressValidation::Always`], an Initial packet without a valid token costs a Retry, and with [`AddressValidation::Never`], a TLS session, which an Initial packet that does not open discards at once.
+//! Anyone can send an endpoint datagrams from any address. The checks that need no keys run first, and the endpoint keeps no state for a datagram unless a client's Initial packet opens under its Initial keys, and leaves the connection more to do than drain. An answer is never larger than the datagram it answers, so none amplifies an attack on the address, and answers to Version Negotiation, packets too short to start a connection, and packets for unknown connections are never sent ([RFC 9000 §6.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-6.1), [§14.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-14.1)). With [`AddressValidation::Always`], an Initial packet without a valid token costs a Retry, and one with a token marked as a Retry token that fails costs the Initial keys and a close. With [`AddressValidation::Never`], one costs a TLS session, which the endpoint discards at once if its packet does not open, having started it before opening the packet, as the connection does; anyone can seal an Initial packet that opens, so that order costs an attacker nothing. A connection whose handshake hears nothing for ten seconds closes itself, which bounds how many an attacker keeps the endpoint holding.
 
 use crate::TransportErrorCode;
-use crate::connection::{Connection, DATAGRAM_SIZE};
+use crate::connection::{Connection, DATAGRAM_SIZE, State};
 use crate::frame::{ConnectionClose, Frame};
 use crate::protection::{self, PROTECTED_SIZE_LOWER_LIMIT, TAG_SIZE, tls_version};
 use crate::retry::{PSEUDO_PACKET_PREFIX_SIZE, RetryTokens, TokenError};
@@ -42,7 +42,7 @@ const ORIGINAL_DESTINATION_SIZE_LOWER_LIMIT: usize = 8;
 pub enum AddressValidation {
     /// Every connection: an Initial packet without a valid Retry token is answered with a Retry, which costs the endpoint no state and the client a round trip.
     Always,
-    /// None: every Initial packet that opens starts a connection, limited to three times what the client sends until it completes its handshake.
+    /// None: every Initial packet that opens starts a connection, which sends at most three times what it receives until the client's first Handshake packet validates its address.
     Never,
 }
 
@@ -175,14 +175,11 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
         let Ok(packet) = LongPacket::parse(header) else {
             return Received::Dropped;
         };
-        let Some(destination) = ConnectionId::new(header.destination())
-            .filter(|destination| destination.len() >= ORIGINAL_DESTINATION_SIZE_LOWER_LIMIT)
-        else {
-            return Received::Dropped;
-        };
         if packet.packet_type() != LongPacketType::Initial {
             return Received::Dropped;
         }
+        let destination = ConnectionId::new(header.destination())
+            .expect("LongPacket::parse refuses identifiers longer than 20 bytes");
         let token = packet.token();
         let original_destination = if token.is_empty() {
             None
@@ -209,11 +206,18 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
                 }
             }
         };
+        // An identifier the client chose must be at least 8 bytes (§7.2), unlike one this endpoint issued for a Retry, which the token authenticates.
+        if original_destination.is_none()
+            && destination.len() < ORIGINAL_DESTINATION_SIZE_LOWER_LIMIT
+        {
+            return Received::Dropped;
+        }
         if original_destination.is_none() && self.validation == AddressValidation::Always {
             let Ok(source) = self
                 .generator
                 .issue(&self.server_use, time.system, &mut self.random)
             else {
+                // RFC 9000 §5.2.2 would have the endpoint refuse with CONNECTION_REFUSED; until the generator's first tick, or once its nonces run out, it drops, which costs less and keeps no state.
                 return Received::Dropped;
             };
             return match self.tokens.retry(
@@ -242,7 +246,7 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
         original_destination: Option<ConnectionId>,
         time: Timestamp,
     ) -> Received<A::Session> {
-        // A Retry token binds the identifier the client sends to, which this endpoint issued for its Retry, so it serves as the connection's own.
+        // A Retry token binds the identifier the client sends to, which this endpoint issued for its Retry, so it serves as the connection's own. A token replayed from its address within its lifetime, after the connection was removed, starts another with the same identifier, as the client retrying would; its packets then go to that one.
         let local_id = match original_destination {
             Some(_) => destination,
             None => match self
@@ -250,6 +254,7 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
                 .issue(&self.server_use, time.system, &mut self.random)
             {
                 Ok(local_id) => local_id,
+                // Dropped rather than refused, as for a Retry.
                 Err(_) => return Received::Dropped,
             },
         };
@@ -272,8 +277,10 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
         };
         let mut connection = Box::new(connection);
         connection.receive(datagram, time.monotonic);
-        // A datagram whose Initial packet does not open leaves no state.
-        if !connection.has_processed() {
+        // A datagram whose Initial packet does not open leaves no state, nor one that closed the connection, which then has nothing to send.
+        if !connection.has_processed()
+            || matches!(connection.state(), State::Draining | State::Closed)
+        {
             return Received::Dropped;
         }
         let handle = match self.free.pop() {

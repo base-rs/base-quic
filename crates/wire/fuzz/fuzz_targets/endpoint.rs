@@ -1,7 +1,13 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! A server's endpoint, validating addresses or not as the first byte says, takes what the fuzzer sends it from three addresses as time passes: raw datagrams, short headers to identifiers it routes, and Initial packets of any version that the harness seals with the toy provider's keys, to identifiers it routes, to a Retry's, or to new ones, with no token, a token from one of its Retries, that token altered, or the fuzzer's bytes, and perhaps a tag that fails or a Length that does not parse; and the fuzzer removes connections, again or not. A model of its routes checks every outcome: a datagram whose destination identifier the model routes goes to that connection; any other is dropped, accepted as a new connection, or answered. An answer is never larger than the datagram, is sent only for datagrams of at least 1200 bytes, and is Version Negotiation listing both versions for an unsupported version, a Retry that verifies, for a server that validates addresses, or a close with INVALID_TOKEN that opens under the client's Initial keys, for a packet with a token. A connection is accepted only from an Initial packet of at least 1200 bytes to an identifier of at least 8, and, by a server that validates addresses, only with a token from one of its Retries, to that Retry's identifier, which the connection keeps as its own. A sealed Initial packet with such a token, unaltered, from the address and of the version it was issued for, within its lifetime, is always accepted, as is any sealed Initial packet without a token by a server that does not validate addresses, and one without a token is always answered with a Retry by a server that does.
+//! A server's endpoint, validating addresses or not as the first byte says, takes what the fuzzer sends it from three addresses as time passes: raw datagrams, short headers to identifiers it routes, and Initial packets of any version that the harness seals with the toy provider's keys, to identifiers it routes, to a Retry's, or to new ones, with no token, a token from one of its Retries, that token altered, or the fuzzer's bytes, and perhaps a tag that fails or a Length that does not parse; and the fuzzer removes connections, again or not. A model of its routes checks every outcome: a datagram whose destination identifier the model routes goes to that connection; any other is dropped, accepted as a new connection, or answered. An answer is never larger than the datagram, is sent only for datagrams of at least 1200 bytes, and is Version Negotiation listing both versions for an unsupported version, a Retry that verifies, for a server that validates addresses, or a close with INVALID_TOKEN that opens under the client's Initial keys, for a packet with a token. Every datagram the harness builds has one outcome it expects, which it requires:
+//!
+//! - an unrouted short header is dropped, and a long header of an unsupported version is answered with Version Negotiation in a datagram of at least 1200 bytes, and otherwise dropped;
+//! - a packet of version 1 or 2 is dropped unless it is a parseable Initial packet in a datagram of at least 1200 bytes;
+//! - one whose token is marked as a Retry token, but is not one of the endpoint's, unaltered, from the address and of the version it was issued for, to its Retry's identifier, within its lifetime, is answered with a close if it opens, and otherwise dropped;
+//! - one with such a valid token is accepted with the Retry's identifier as the connection's own, if it opens and leaves the connection more to do than drain;
+//! - one with no token, or one not marked, to an identifier of at least 8 bytes, once the generator issues identifiers, is answered with a Retry by a server that validates addresses, and otherwise accepted as above; it is dropped otherwise.
 
 #![no_main]
 
@@ -15,7 +21,7 @@ mod provider;
 mod session;
 
 use base_quic::TransportErrorCode;
-use base_quic::connection::DATAGRAM_SIZE;
+use base_quic::connection::{Connection, DATAGRAM_SIZE, State};
 use base_quic::endpoint::{AddressValidation, Endpoint, Handle, Received, Timestamp, VERSIONS};
 use base_quic::frame::Frame;
 use base_quic::protection::{self, tls_version};
@@ -23,9 +29,9 @@ use base_quic::retry::{RetryTokens, verify};
 use base_quic::tls::QuicConnect;
 use base_quic::transport_parameters::TransportParameters;
 use base_quic::wire::{
-    Codepoint, ConnectionIdCodec, ConnectionIdGenerator, Header, IssueError, LongHeader,
-    LongHeaderFields, LongPacket, LongPacketType, PacketNumber, RandomSource, RoutingConfiguration,
-    ServerId, Version, VersionNegotiation,
+    Codepoint, ConnectionId, ConnectionIdCodec, ConnectionIdGenerator, Header, IssueError,
+    LongHeader, LongHeaderFields, LongPacket, LongPacketType, PacketNumber, RandomSource,
+    RoutingConfiguration, ServerId, Version, VersionNegotiation,
 };
 use libfuzzer_sys::fuzz_target;
 use provider::Provider;
@@ -76,18 +82,35 @@ impl RandomSource for Secrets {
 /// A token from one of the endpoint's Retries, and what it was issued for.
 struct Issued {
     token: Vec<u8>,
+    original_destination: Vec<u8>,
     retry_source: Vec<u8>,
     version: Version,
     address: usize,
     time: Duration,
 }
 
-/// What the harness expects of a datagram it built, beyond what the model checks of every datagram.
-#[derive(Clone, Copy, PartialEq)]
+/// What the harness expects of a datagram, unless the model routes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Expected {
-    Nothing,
+    /// The fuzzer's bytes, which may be anything but routed.
+    Any,
+    Dropped,
     Accepted,
     Retry,
+    Close,
+    Negotiation,
+}
+
+/// The first byte of a Retry token, less its key generation bit, and the sizes of the tokens an endpoint issues: those it validates, rather than not recognise.
+const RETRY_FORMAT: u8 = 0x52;
+const TOKEN_SIZES: std::ops::RangeInclusive<usize> = 33..=53;
+
+/// Whether the endpoint takes `token` for one of its Retry tokens, whether or not it is valid.
+fn is_marked(token: &[u8]) -> bool {
+    token
+        .first()
+        .is_some_and(|format| format & !1 == RETRY_FORMAT)
+        && TOKEN_SIZES.contains(&token.len())
 }
 
 struct Harness {
@@ -128,14 +151,30 @@ impl Harness {
             );
             return;
         }
-        match outcome {
+        let kind = match &outcome {
             Received::Connection(_) => panic!("a datagram for no connection routed to one"),
-            Received::Dropped => assert!(
-                expected == Expected::Nothing,
-                "dropped a datagram to accept or retry"
-            ),
+            Received::Dropped => Expected::Dropped,
+            Received::Accepted(..) => Expected::Accepted,
+            Received::Answer(range) => match Header::parse(&output[range.clone()], |_| None) {
+                Ok(Header::Long(answer)) if answer.version() == Version::NEGOTIATION => {
+                    Expected::Negotiation
+                }
+                Ok(Header::Long(answer))
+                    if LongPacket::parse(answer)
+                        .is_ok_and(|packet| packet.packet_type() == LongPacketType::Retry) =>
+                {
+                    Expected::Retry
+                }
+                _ => Expected::Close,
+            },
+        };
+        assert!(
+            expected == Expected::Any || kind == expected,
+            "expected {expected:?}, not {kind:?}"
+        );
+        match outcome {
+            Received::Connection(_) | Received::Dropped => {}
             Received::Accepted(handle, connection) => {
-                assert!(expected != Expected::Retry, "accepted a datagram to retry");
                 let Some(Header::Long(header)) = header else {
                     panic!("accepted a datagram without a long header");
                 };
@@ -146,12 +185,16 @@ impl Harness {
                 assert!(!self.handles.contains(&handle), "a handle given twice");
                 let local_id = connection.local_id().to_vec();
                 if self.validation == AddressValidation::Always {
+                    let time = self.time.monotonic;
                     assert!(
                         self.issued
                             .iter()
                             .any(|issued| issued.token == packet.token()
-                                && issued.retry_source == header.destination()),
-                        "accepted without a token from a Retry to its identifier"
+                                && issued.retry_source == header.destination()
+                                && issued.address == address
+                                && issued.version == header.version()
+                                && time - issued.time < LIFETIME),
+                        "accepted without a valid token from a Retry to its identifier"
                     );
                     assert_eq!(local_id, header.destination());
                 }
@@ -171,18 +214,14 @@ impl Harness {
                     panic!("answered a datagram without a long header");
                 };
                 let answer = &output[range];
-                let retry = self.check_answer(&received, answer, address);
-                assert!(
-                    expected == Expected::Nothing || (expected == Expected::Retry && retry),
-                    "answered a datagram to accept"
-                );
+                self.check_answer(&received, answer, address);
             }
         }
         assert_eq!(self.endpoint.connection_count(), self.handles.len());
     }
 
-    /// Checks an answer to `received`, returning whether it is a Retry.
-    fn check_answer(&mut self, received: &LongHeader<'_>, answer: &[u8], address: usize) -> bool {
+    /// Checks an answer to `received`.
+    fn check_answer(&mut self, received: &LongHeader<'_>, answer: &[u8], address: usize) {
         let Ok(Header::Long(header)) = Header::parse(answer, |_| None) else {
             panic!("an answer that does not parse");
         };
@@ -195,7 +234,7 @@ impl Harness {
             let negotiation = VersionNegotiation::parse(header).unwrap();
             assert_eq!(negotiation.source(), received.destination());
             assert!(negotiation.versions().eq(VERSIONS));
-            return false;
+            return;
         }
         assert_eq!(header.version(), received.version());
         let packet = LongPacket::parse(header).expect("an answer that does not parse");
@@ -208,6 +247,7 @@ impl Harness {
                 );
                 self.issued.push(Issued {
                     token: packet.token().to_vec(),
+                    original_destination: received.destination().to_vec(),
                     retry_source: header.source().to_vec(),
                     version: header.version(),
                     address,
@@ -217,8 +257,8 @@ impl Harness {
             }
             LongPacketType::Initial => {
                 assert!(
-                    !received_token.is_empty(),
-                    "closed a connection without a token"
+                    is_marked(received_token),
+                    "closed a connection without a marked token"
                 );
                 assert_eq!(header.source(), received.destination());
                 let tls = tls_version(header.version()).unwrap();
@@ -242,7 +282,6 @@ impl Harness {
             }
             other => panic!("an answer of type {other:?}"),
         }
-        packet.packet_type() == LongPacketType::Retry
     }
 
     /// An identifier from the input: one known, or new bytes of a size the input gives.
@@ -266,7 +305,8 @@ impl Harness {
         let source_size = usize::from(input.byte()? % 21);
         let source = input.bytes(source_size)?;
         let address = usize::from(input.byte()? % 3);
-        let mut expected = Expected::Nothing;
+        // The original destination identifier of a token the endpoint should accept.
+        let mut valid = None;
         let token = match input.byte()? % 4 {
             0 => Vec::new(),
             1 | 2 if !self.issued.is_empty() => {
@@ -282,7 +322,7 @@ impl Harness {
                     && issued.retry_source == destination
                     && self.time.monotonic - issued.time < LIFETIME
                 {
-                    expected = Expected::Accepted;
+                    valid = Some(issued.original_destination.clone());
                 }
                 token
             }
@@ -313,7 +353,12 @@ impl Harness {
             datagram.extend(&source);
             datagram.extend(&payload);
             datagram.resize(datagram.len().max(size), 0);
-            self.receive(&datagram, address, Expected::Nothing);
+            let expected = if datagram.len() >= DATAGRAM_SIZE {
+                Expected::Negotiation
+            } else {
+                Expected::Dropped
+            };
+            self.receive(&datagram, address, expected);
             return Some(());
         };
         let mut datagram = vec![0; DATAGRAM_SIZE.max(size)];
@@ -350,36 +395,74 @@ impl Harness {
         .ok()?;
         datagram.truncate(size.max(end));
         // The input may break the packet: its tag, so that it does not open, or its Length, so that it does not parse.
-        let (opens, parses) = match (flags & 4 == 4, flags & 8 == 8) {
+        let opens = match (flags & 4 == 4, flags & 8 == 8) {
             (true, _) => {
                 datagram[end - 1] ^= 1;
-                (false, true)
+                false
             }
             (false, true) => {
                 layout.set_length(&mut datagram, 0x3fff)?;
-                (false, false)
+                false
             }
-            (false, false) => (true, true),
+            (false, false) => true,
         };
-        let acceptable = packet_type == LongPacketType::Initial
-            && datagram.len() >= DATAGRAM_SIZE
-            && destination.len() >= 8
-            && parses;
-        if expected == Expected::Accepted && !opens {
-            expected = Expected::Nothing;
-        }
-        if acceptable && token.is_empty() && self.time.system >= self.start {
-            expected = match self.validation {
-                AddressValidation::Always => Expected::Retry,
-                AddressValidation::Never if opens => Expected::Accepted,
-                AddressValidation::Never => Expected::Nothing,
-            };
-        }
-        if !acceptable {
-            expected = Expected::Nothing;
-        }
+        let header = match Header::parse(&datagram, |_| None) {
+            Ok(Header::Long(header)) => header,
+            _ => unreachable!("the harness writes a long header"),
+        };
+        let parses = LongPacket::parse(header).is_ok();
+        let issues = self.time.system >= self.start;
+        let expected = if packet_type != LongPacketType::Initial
+            || datagram.len() < DATAGRAM_SIZE
+            || !parses
+        {
+            Expected::Dropped
+        } else if let Some(original_destination) = valid {
+            self.acceptance(&datagram, opens, Some(&original_destination))
+        } else if is_marked(&token) {
+            if opens {
+                Expected::Close
+            } else {
+                Expected::Dropped
+            }
+        } else if destination.len() < 8 || !issues {
+            Expected::Dropped
+        } else if self.validation == AddressValidation::Always {
+            Expected::Retry
+        } else {
+            self.acceptance(&datagram, opens, None)
+        };
         self.receive(&datagram, address, expected);
         Some(())
+    }
+
+    /// What becomes of an Initial packet that the endpoint accepts a connection from, validated for `original_destination` if any: accepted if it opens, unless the connection then only drains, as after a client's CONNECTION_CLOSE, which a connection started directly shows.
+    fn acceptance(
+        &self,
+        datagram: &[u8],
+        opens: bool,
+        original_destination: Option<&[u8]>,
+    ) -> Expected {
+        if !opens {
+            return Expected::Dropped;
+        }
+        let Ok(Header::Long(header)) = Header::parse(datagram, |_| None) else {
+            unreachable!("the harness writes a long header");
+        };
+        let mut connection = Connection::accept(
+            &Provider,
+            &header,
+            &TransportParameters::default(),
+            ConnectionId::new(&[0x2a; IDENTIFIER_SIZE]).unwrap(),
+            original_destination.map(|bytes| ConnectionId::new(bytes).unwrap()),
+            self.time.monotonic,
+        )
+        .expect("the harness's parameters and identifiers are accepted");
+        connection.receive(&mut datagram.to_vec(), self.time.monotonic);
+        match connection.state() {
+            State::Draining | State::Closed => Expected::Dropped,
+            _ => Expected::Accepted,
+        }
     }
 
     /// A short header to an identifier the input chooses, with the input's bytes after it.
@@ -390,7 +473,7 @@ impl Harness {
         let mut datagram = vec![0x40];
         datagram.extend(&destination);
         datagram.extend(input.bytes(size)?);
-        self.receive(&datagram, address, Expected::Nothing);
+        self.receive(&datagram, address, Expected::Dropped);
         Some(())
     }
 }
@@ -462,7 +545,7 @@ fuzz_target!(|data: &[u8]| {
                 let raw_size = usize::from(input.byte()?) * 6;
                 let address = usize::from(input.byte()? % 3);
                 let datagram = input.bytes(raw_size.min(input.0.len()))?;
-                harness.receive(&datagram, address, Expected::Nothing);
+                harness.receive(&datagram, address, Expected::Any);
                 Some(())
             })(),
             4 => (|| {

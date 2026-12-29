@@ -7,7 +7,7 @@ use crate::support::{self, faulty::Faulty};
 use crate::tls::{QuicConnect, QuicConnection};
 use crate::wire::{
     Codepoint, ConnectionIdCodec, IssueError, LongHeader, RoutingConfiguration, ServerId,
-    VersionNegotiation,
+    ServerIdProtection, VersionNegotiation,
 };
 use base_endpoint::tls::{Acceptor, Connector};
 use std::net::Ipv4Addr;
@@ -85,9 +85,18 @@ enum Outcome {
 
 impl Host {
     fn new(validation: AddressValidation) -> (Faulty<Connector>, Self, Timestamp) {
+        let (generator, start) = generator(2);
+        Self::with_generator(validation, generator, start)
+    }
+
+    /// A host whose endpoint issues identifiers from `generator`, at the wall-clock `start`.
+    fn with_generator(
+        validation: AddressValidation,
+        generator: ConnectionIdGenerator,
+        start: Duration,
+    ) -> (Faulty<Connector>, Self, Timestamp) {
         let (connector, acceptor) = support::providers();
         let tokens = RetryTokens::new(Faulty::new(acceptor), &mut Sequence(1), LIFETIME).unwrap();
-        let (generator, start) = generator(2);
         let endpoint = Endpoint::new(
             tokens,
             generator,
@@ -315,6 +324,41 @@ fn validates_an_address_then_accepts_and_routes() {
     host.endpoint.remove(Handle(7));
     assert_eq!(host.endpoint.connection_count(), 0);
     assert_eq!(host.receive(&ping, address(), time), Outcome::Dropped);
+}
+
+/// A Retry's identifier is the endpoint's, so it may be shorter than the 8 bytes a client's must be: here 6, the fewest QUIC-LB allows.
+#[test]
+fn validates_an_address_with_identifiers_shorter_than_a_clients() {
+    let codec = ConnectionIdCodec::new(RoutingConfiguration {
+        codepoint: Codepoint::new(2).unwrap(),
+        server_id_size: 1,
+        nonce_size: 4,
+        server_use_size: 0,
+        self_described_size: false,
+        protection: ServerIdProtection::ClearText,
+    })
+    .unwrap();
+    let generator = ConnectionIdGenerator::new(
+        codec,
+        ServerId::new(&[9]).unwrap(),
+        SYSTEM,
+        &mut Sequence(4),
+    )
+    .unwrap();
+    let (connector, mut host, time) =
+        Host::with_generator(AddressValidation::Always, generator, SYSTEM);
+    let mut client = connect(&connector);
+    let outcomes = exchange(&mut client, &connector, &mut host, time);
+    assert!(
+        outcomes.contains(&Outcome::Accepted(Handle(0))),
+        "{outcomes:?}"
+    );
+    let server = host.connections[0].as_ref().unwrap();
+    assert_established(&client, server);
+    assert_eq!(server.local_id().len(), 6);
+    // An identifier that short from a client, without a token, is dropped.
+    let short = crafted(LongPacketType::Initial, &[3; 7], &[], DATAGRAM_SIZE);
+    assert_eq!(host.receive(&short, address(), time), Outcome::Dropped);
 }
 
 #[test]
@@ -548,10 +592,31 @@ fn drops_what_starts_no_connection() {
 fn accepts_an_initial_packet_that_breaks_a_rule_to_close_it() {
     // A packet that opens, but whose first frame, HANDSHAKE_DONE, a client never sends: the connection closes with PROTOCOL_VIOLATION, and so is kept, to send the close.
     let (connector, mut host, time) = Host::new(AddressValidation::Never);
+    let datagram = opening(&connector, &[0x1e]);
+    assert_eq!(
+        host.receive(&datagram, address(), time),
+        Outcome::Accepted(Handle(0))
+    );
+    let server = host.connection(Handle(0));
+    assert_eq!(server.state(), State::Closing);
+    assert!(!flush(server, TIME).is_empty());
+}
+
+#[test]
+fn drops_an_initial_packet_that_closes_the_connection() {
+    // CONNECTION_CLOSE with no error, frame type 0 and no reason: the connection would drain, with nothing to send.
+    let (connector, mut host, time) = Host::new(AddressValidation::Never);
+    let datagram = opening(&connector, &[0x1c, 0, 0, 0]);
+    assert_eq!(host.receive(&datagram, address(), time), Outcome::Dropped);
+    assert_eq!(host.endpoint.connection_count(), 0);
+}
+
+/// A client's Initial packet to the original destination, without a token, whose frames are `frames` and then PADDING, sealed under its Initial keys.
+fn opening(connector: &Faulty<Connector>, frames: &[u8]) -> Vec<u8> {
     let destination = id(ORIGINAL_DESTINATION);
     let mut datagram = crafted(LongPacketType::Initial, &destination, &[], DATAGRAM_SIZE);
     let layout_end = 1 + 4 + 1 + 8 + 1 + 4 + 1 + 2;
-    datagram[layout_end + 1] = 0x1e;
+    datagram[layout_end + 1..layout_end + 1 + frames.len()].copy_from_slice(frames);
     let keys = connector
         .initial_keys(crate::tls::Version::V1, &destination)
         .unwrap();
@@ -562,13 +627,7 @@ fn accepts_an_initial_packet_that_breaks_a_rule_to_close_it() {
         &mut datagram[..layout_end + 100],
     )
     .unwrap();
-    assert_eq!(
-        host.receive(&datagram, address(), time),
-        Outcome::Accepted(Handle(0))
-    );
-    let server = host.connection(Handle(0));
-    assert_eq!(server.state(), State::Closing);
-    assert!(!flush(server, TIME).is_empty());
+    datagram
 }
 
 #[test]
