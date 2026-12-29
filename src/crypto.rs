@@ -201,6 +201,12 @@ impl<S: QuicSession> Crypto<S> {
         self.confirmed
     }
 
+    /// The level whose CRYPTO stream holds what [`write_handshake`](Self::write_handshake) appends next, so that a connection can pass that level's buffer.
+    #[inline]
+    pub fn write_level(&self) -> Level {
+        self.write_level
+    }
+
     /// Whether the connection has keys at `level`: Initial and Handshake keys from when the handshake yields them until they are discarded, 1-RTT keys from when it yields them on. A connection discards a level's recovery state once its keys are gone.
     #[inline]
     pub fn has_keys(&self, level: Level) -> bool {
