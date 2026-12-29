@@ -3,7 +3,7 @@
 
 //! Times protecting and unprotecting a full-size 1-RTT packet through [`base_quic::crypto::Crypto`], which chooses the keys, counts the packet and handles its key phase, and through [`base_quic::protection`] with the same keys, so that the difference is what `Crypto` adds per packet.
 //!
-//! The keys are the default provider's AES-128-GCM keys, as 1-RTT packets of the default suite use; a session stands in for the handshake, giving Initial keys as 1-RTT keys. Run with `cargo bench -p base-quic --bench crypto -- <case> <iterations>` to measure one case, for example under `perf stat -e instructions`; with no arguments every case runs and reports nanoseconds per operation. Opening cases copy the sealed packet into place before each open.
+//! The keys are the default provider's Initial keys, AES-128-GCM, which a session gives as 1-RTT keys, standing in for the handshake. The provider negotiates AES-256-GCM for 1-RTT packets by default, whose four more AES rounds cost more per block; `benches/connection.rs` uses the keys a handshake negotiates. Run with `cargo bench -p base-quic --bench crypto -- <case> <iterations>` to measure one case, for example under `perf stat -e instructions`; with no arguments every case runs and reports nanoseconds per operation. Opening cases copy the sealed packet into place before each open.
 
 use base_endpoint::tls::{Configuration, Connector, TlsSession, Verification};
 use base_quic::crypto::Crypto;

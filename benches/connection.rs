@@ -234,7 +234,7 @@ fn main() {
         .skip(1)
         .filter(|argument| argument != "--bench")
         .collect();
-    // Fewer than the 2²² packets after which a key would update, at half of AES-128-GCM's confidentiality limit.
+    // Fewer than the 2²² packets after which a key would update, at half of AES-GCM's confidentiality limit.
     let iterations: u64 = arguments
         .get(1)
         .map_or(if benchmarking { 1_000_000 } else { 1000 }, |count| {
