@@ -5,7 +5,7 @@
 //!
 //! The cases, each with a `direct-` baseline:
 //!
-//! - `flood`: a client's first Initial packet, without a token, answered with a Retry by an endpoint that validates addresses; directly, parsing it, issuing an identifier and writing the Retry. `flood-system` is the same with the operating system's random source, which the generator draws from for each batch of identifiers it prepares, and which has no baseline.
+//! - `flood`: a client's first Initial packet, without a token, answered with a Retry by an endpoint that validates addresses; directly, parsing it, encrypting a count for the Retry's identifier and writing the Retry. `flood-system` is the same with the operating system's random source, which the Retry token's nonce draws from, and has no baseline.
 //! - `invalid-token`: an Initial packet with a Retry token returned from another address, answered with a close, with no limit on closes; directly, the token's check, the Initial keys, opening the packet and sealing the close. `invalid-token-limited` is the same past the limit, dropped, and has no baseline.
 //! - `negotiate`: a long header of an unsupported version, answered with Version Negotiation.
 //! - `small`: an Initial packet in a datagram too small to start a connection, dropped.
@@ -16,6 +16,10 @@
 //!
 //! Run with `cargo bench -p base-quic --bench endpoint -- <case> <iterations>` to measure one case, for example under `perf stat -e instructions`; with no arguments every case runs and reports nanoseconds per datagram. The `accept` cases run a hundredth of the iterations. Cases run in one process disturb one another's caches and allocator, so for figures to compare, run each alone.
 
+use aes::{
+    Aes128,
+    cipher::{Array, BlockCipherEncrypt, KeyInit},
+};
 use base_endpoint::tls::{Acceptor, Configuration, Connector, Identity, Verification};
 use base_quic::connection::{Connection, DATAGRAM_SIZE};
 use base_quic::endpoint::{AddressValidation, Endpoint, Received, Timestamp};
@@ -207,6 +211,8 @@ fn main() {
     let (mut direct_generator, _) = generator(2);
     let mut direct_tokens = RetryTokens::new(acceptor.clone(), &mut Sequence(1), LIFETIME).unwrap();
     let mut direct_random = Sequence(3);
+    let retry_ids = Aes128::new(&[9; 16].into());
+    let mut retry_count = 0_u64;
     let mut close = [0; DATAGRAM_SIZE];
     let close_size = {
         let Received::Answer(range) =
@@ -291,9 +297,13 @@ fn main() {
                 assert!(unrouted(&routes, header.destination()));
                 let packet = LongPacket::parse(header).unwrap();
                 assert!(packet.token().is_empty());
-                let source = direct_generator
-                    .issue(&[], time_now.system, &mut direct_random)
-                    .unwrap();
+                retry_count += 1;
+                let mut block = Array::from(u128::from(retry_count).to_be_bytes());
+                retry_ids.encrypt_block(&mut block);
+                let mut bytes = [0b111 << 5 | 11; 12];
+                bytes[1..].copy_from_slice(&block[..11]);
+                bytes[11] ^= u8::from(bytes[..] == *header.destination());
+                let source = ConnectionId::new(&bytes).unwrap();
                 let retry = direct_tokens
                     .retry(
                         &mut direct_random,

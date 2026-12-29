@@ -5,7 +5,7 @@
 //!
 //! The caller passes each datagram from a client to [`Endpoint::receive`], with the client's address and the time, and acts on what it returns: it passes the datagram to the connection a [`Handle`] names, keeps a connection the endpoint accepted, which has taken its datagram already, or sends the answer the endpoint wrote back to the address. It keeps its connections itself, at their handles' [`index`](Handle::index), and calls [`remove`](Endpoint::remove) once it has discarded one.
 //!
-//! Every identifier the endpoint gives a connection or a Retry comes from its [`ConnectionIdGenerator`], so that the server's load balancer, if any, routes the client's packets to it ([QUIC-LB](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html)). A client's Initial packets carry the identifier the client chose until it hears from the server, so the endpoint routes that one too, for the connection's life.
+//! Every identifier the endpoint gives a connection comes from its [`ConnectionIdGenerator`], so that the server's load balancer, if any, routes the client's packets to it ([QUIC-LB](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html)). A client's Initial packets carry the identifier the client chose until it hears from the server, so the endpoint routes that one too, for the connection's life. A Retry's identifier, which the client's next Initial packets carry, costs one AES block rather than the generator's work, and so is unroutable ([QUIC-LB §3.2](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-3.2)): a load balancer routes those packets by their addresses, so a server behind one validates the tokens of the others' Retries only if they share Retry token keys.
 //!
 //! # What an attacker can make it do
 //!
@@ -22,6 +22,10 @@ use crate::wire::{
     ConnectionId, ConnectionIdGenerator, Header, LongHeaderFields, LongPacket, LongPacketType,
     PacketNumber, RandomSource, Version, VersionNegotiation,
 };
+use aes::{
+    Aes128,
+    cipher::{Array, BlockCipherEncrypt, KeyInit},
+};
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -36,6 +40,42 @@ pub const VERSIONS: [Version; 2] = [Version::V1, Version::V2];
 
 /// The fewest bytes of a client's destination identifier in its first Initial packet ([RFC 9000 §7.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-7.2)).
 const ORIGINAL_DESTINATION_SIZE_LOWER_LIMIT: usize = 8;
+
+/// The size of a Retry's identifier.
+const RETRY_ID_SIZE: usize = 12;
+
+/// The first octet of a Retry's identifier: QUIC-LB's unroutable codepoint, and the size of the rest.
+const RETRY_ID_FIRST_OCTET: u8 = 0b111 << 5 | (RETRY_ID_SIZE - 1) as u8;
+
+/// Retry packets' identifiers: each an AES block over a count, under a key of the endpoint's own, cut to size, so that the endpoint gives each client it asks to retry its own, which no one else can predict. Unlike the generator's, they carry no tick, as an instance's key is its own, and need not route.
+struct RetryIds {
+    aes: Aes128,
+    count: u64,
+}
+
+impl RetryIds {
+    fn new(random: &mut impl RandomSource) -> Self {
+        let mut key = [0u8; 16];
+        random.fill(&mut key);
+        Self {
+            aes: Aes128::new(&key.into()),
+            count: 0,
+        }
+    }
+
+    /// The next, which is never the client's `destination` ([RFC 9000 §17.2.5.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2.5.1)).
+    #[inline]
+    fn next(&mut self, destination: &[u8]) -> ConnectionId {
+        self.count += 1;
+        let mut block = Array::from(u128::from(self.count).to_be_bytes());
+        self.aes.encrypt_block(&mut block);
+        let mut bytes = [RETRY_ID_FIRST_OCTET; RETRY_ID_SIZE];
+        bytes[1..].copy_from_slice(&block[..RETRY_ID_SIZE - 1]);
+        // Equal only by a chance of 2⁻⁸⁸, which changing a bit settles.
+        bytes[RETRY_ID_SIZE - 1] ^= u8::from(bytes[..] == *destination);
+        ConnectionId::new(&bytes).expect("a Retry's identifier is under 20 bytes")
+    }
+}
 
 /// The closes with `INVALID_TOKEN` an endpoint sends a second unless [set otherwise](Endpoint::set_invalid_token_close_limit): each costs about what accepting a connection does, and anyone can forge the packets that ask for one, so past this the endpoint drops them, as [RFC 9000 §8.1.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.1.2) allows. A thousand a second is under a millisecond of work.
 pub const INVALID_TOKEN_CLOSE_LIMIT: u32 = 1000;
@@ -109,6 +149,7 @@ pub enum Received<S: QuicSession> {
 pub struct Endpoint<A: QuicAccept, R: RandomSource> {
     tokens: RetryTokens<A>,
     generator: ConnectionIdGenerator,
+    retry_ids: RetryIds,
     random: R,
     parameters: TransportParameters,
     validation: AddressValidation,
@@ -122,7 +163,7 @@ pub struct Endpoint<A: QuicAccept, R: RandomSource> {
 }
 
 impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
-    /// An endpoint that accepts connections with `tokens`' provider, which also seals its Retry tokens, issuing identifiers from `generator` with `server_use` after their nonces, and giving them `parameters`, the server's transport parameters but for the identifiers, which each connection sets. `random`, which must be unpredictable, gives the generator's random bits, the token keys' secrets, and Version Negotiation's unused bits.
+    /// An endpoint that accepts connections with `tokens`' provider, which also seals its Retry tokens, issuing identifiers from `generator` with `server_use` after their nonces, and giving them `parameters`, the server's transport parameters but for the identifiers, which each connection sets. `random`, which must be unpredictable, gives the generator's random bits, the token keys' secrets, the key of Retry packets' identifiers, and Version Negotiation's unused bits.
     ///
     /// # Errors
     ///
@@ -130,7 +171,7 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
     pub fn new(
         tokens: RetryTokens<A>,
         generator: ConnectionIdGenerator,
-        random: R,
+        mut random: R,
         parameters: TransportParameters,
         validation: AddressValidation,
         server_use: &[u8],
@@ -145,6 +186,7 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
         Ok(Self {
             tokens,
             generator,
+            retry_ids: RetryIds::new(&mut random),
             random,
             parameters,
             validation,
@@ -253,13 +295,7 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
             return Received::Dropped;
         }
         if original_destination.is_none() && self.validation == AddressValidation::Always {
-            let Ok(source) = self
-                .generator
-                .issue(&self.server_use, time.system, &mut self.random)
-            else {
-                // RFC 9000 §5.2.2 would have the endpoint refuse with CONNECTION_REFUSED; until the generator's first tick, or once its nonces run out, it drops, which costs less and keeps no state.
-                return Received::Dropped;
-            };
+            let source = self.retry_ids.next(&destination);
             return match self.tokens.retry(
                 &mut self.random,
                 &header,
@@ -286,17 +322,13 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
         original_destination: Option<ConnectionId>,
         time: Timestamp,
     ) -> Received<A::Session> {
-        // A Retry token binds the identifier the client sends to, which this endpoint issued for its Retry, so it serves as the connection's own. A token replayed from its address within its lifetime, after the connection was removed, starts another with the same identifier, as the client retrying would; its packets then go to that one.
-        let local_id = match original_destination {
-            Some(_) => destination,
-            None => match self
-                .generator
-                .issue(&self.server_use, time.system, &mut self.random)
-            {
-                Ok(local_id) => local_id,
-                // Dropped rather than refused, as for a Retry.
-                Err(_) => return Received::Dropped,
-            },
+        // A Retry token replayed from its address within its lifetime, after the connection was removed, starts another, as the client retrying would; packets to the Retry's identifier then go to that one.
+        let Ok(local_id) = self
+            .generator
+            .issue(&self.server_use, time.system, &mut self.random)
+        else {
+            // RFC 9000 §5.2.2 would have the endpoint refuse with CONNECTION_REFUSED; until the generator's first tick, or once its nonces run out, it drops, which costs less and keeps no state.
+            return Received::Dropped;
         };
         // Only an identifier that collided by chance with another connection's would be routed already.
         if self.routes.contains_key(&local_id) {

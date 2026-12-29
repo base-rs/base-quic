@@ -6,8 +6,9 @@
 //! - an unrouted short header is dropped, and a long header of an unsupported version is answered with Version Negotiation in a datagram of at least 1200 bytes, and otherwise dropped;
 //! - a packet of version 1 or 2 is dropped unless it is a parseable Initial packet in a datagram of at least 1200 bytes;
 //! - one whose token is marked as a Retry token, but is not one of the endpoint's, unaltered, from the address and of the version it was issued for, to its Retry's identifier, within its lifetime, is answered with a close if it opens, and otherwise dropped;
-//! - one with such a valid token is accepted with the Retry's identifier as the connection's own, if it opens and leaves the connection more to do than drain;
-//! - one with no token, or one not marked, to an identifier of at least 8 bytes, once the generator issues identifiers, is answered with a Retry by a server that validates addresses, and otherwise accepted as above; it is dropped otherwise.
+//! - one with such a valid token is accepted, with an identifier from the generator, once it issues them, if it opens and leaves the connection more to do than drain;
+//! - one with no token, or one not marked, to an identifier of at least 8 bytes, is answered by a server that validates addresses with a Retry, from an unroutable identifier of 12 bytes that is not the client's and no other Retry's, and otherwise accepted as above; it is dropped otherwise;
+//! - past the limit a second on closes, one that would be answered with a close, or found not to open, is dropped.
 
 #![no_main]
 
@@ -251,7 +252,7 @@ impl Harness {
                         validated,
                         "accepted without a valid token from a Retry to its identifier"
                     );
-                    assert_eq!(local_id, header.destination());
+                    assert_ne!(local_id, header.destination());
                 }
                 assert!(
                     !self.routes.contains_key(&local_id),
@@ -299,6 +300,15 @@ impl Harness {
                 assert_eq!(self.validation, AddressValidation::Always);
                 assert!(
                     verify(&Provider, header.version(), received.destination(), &packet).unwrap()
+                );
+                let source = header.source();
+                assert!(source.len() == 12 && source[0] == 0b111 << 5 | 11);
+                assert_ne!(source, received.destination());
+                assert!(
+                    self.issued
+                        .iter()
+                        .all(|issued| issued.retry_source != source),
+                    "a Retry's identifier given twice"
                 );
                 self.issued.push(Issued {
                     token: packet.token().to_vec(),
@@ -473,17 +483,23 @@ impl Harness {
         {
             Expected::Dropped
         } else if let Some(original_destination) = valid {
-            self.acceptance(&datagram, opens, Some(&original_destination))
+            if issues {
+                self.acceptance(&datagram, opens, Some(&original_destination))
+            } else {
+                Expected::Dropped
+            }
         } else if is_marked(&token) {
             if opens {
                 Expected::Close
             } else {
                 Expected::Dropped
             }
-        } else if destination.len() < 8 || !issues {
+        } else if destination.len() < 8 {
             Expected::Dropped
         } else if self.validation == AddressValidation::Always {
             Expected::Retry
+        } else if !issues {
+            Expected::Dropped
         } else {
             self.acceptance(&datagram, opens, None)
         };

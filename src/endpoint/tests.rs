@@ -286,13 +286,19 @@ fn validates_an_address_then_accepts_and_routes() {
     let (connector, mut host, time) = Host::new(AddressValidation::Always);
     let mut client = connect(&connector);
     let outcomes = exchange(&mut client, &connector, &mut host, time);
-    // Each datagram of the first ClientHello is answered with a Retry; the client follows the first, whose identifier the connection keeps as its own.
+    // Each datagram of the first ClientHello is answered with a Retry, from an unroutable identifier of its own; the client follows the first, and the connection has one from the generator.
     let first_size = flush_size(&connector);
     assert!(first_size > 1, "a ClientHello of one datagram tests less");
     let Outcome::Answer(retry) = &outcomes[0] else {
         panic!("a Retry, not {:?}", outcomes[0]);
     };
     let retry_source = ConnectionId::new(long_header(retry).source()).unwrap();
+    assert_eq!(retry_source.len(), 12);
+    assert_eq!(retry_source[0], 0b111 << 5 | 11);
+    let Outcome::Answer(other_retry) = &outcomes[1] else {
+        panic!("a Retry, not {:?}", outcomes[1]);
+    };
+    assert_ne!(long_header(other_retry).source(), &*retry_source);
     assert!(
         outcomes[..first_size]
             .iter()
@@ -306,7 +312,14 @@ fn validates_an_address_then_accepts_and_routes() {
     );
     let server = host.connections[0].as_ref().unwrap();
     assert_established(&client, server);
-    assert_eq!(server.local_id(), &retry_source);
+    assert_ne!(server.local_id(), &retry_source);
+    assert!(
+        host.endpoint
+            .generator
+            .codec()
+            .decode(server.local_id())
+            .is_some()
+    );
     assert_eq!(host.endpoint.connection_count(), 1);
     assert!(format!("{:?}", host.endpoint).contains("connection_count: 1"));
 
@@ -326,7 +339,7 @@ fn validates_an_address_then_accepts_and_routes() {
     assert_eq!(host.receive(&ping, address(), time), Outcome::Dropped);
 }
 
-/// A Retry's identifier is the endpoint's, so it may be shorter than the 8 bytes a client's must be: here 6, the fewest QUIC-LB allows.
+/// The endpoint's identifiers may be shorter than the 8 bytes a client's must be: here 6, the fewest QUIC-LB allows.
 #[test]
 fn validates_an_address_with_identifiers_shorter_than_a_clients() {
     let codec = ConnectionIdCodec::new(RoutingConfiguration {
@@ -661,22 +674,41 @@ fn opening(connector: &Faulty<Connector>, frames: &[u8]) -> Vec<u8> {
     datagram
 }
 
+/// Before the generator's first tick, the endpoint issues no identifier, so it accepts no connection, but still answers with a Retry, whose identifier is not the generator's.
 #[test]
 fn drops_what_it_cannot_issue_an_identifier_or_retry_for() {
-    for validation in [AddressValidation::Always, AddressValidation::Never] {
-        let (connector, mut host, time) = Host::new(validation);
-        let mut client = connect(&connector);
-        let first = flush(&mut client, TIME).remove(0);
-        let early = Timestamp {
-            system: SYSTEM,
-            ..time
-        };
-        assert_eq!(host.receive(&first, address(), early), Outcome::Dropped);
-    }
+    let (connector, mut host, time) = Host::new(AddressValidation::Never);
+    let early = Timestamp {
+        system: SYSTEM,
+        ..time
+    };
+    let first = flush(&mut connect(&connector), TIME).remove(0);
+    assert_eq!(host.receive(&first, address(), early), Outcome::Dropped);
+    let (connector, mut host, time) = Host::new(AddressValidation::Always);
+    let (_, second) = retried(&connector, &mut host, early);
+    assert_eq!(host.receive(&second, address(), early), Outcome::Dropped);
+    assert_eq!(
+        host.receive(&second, address(), time),
+        Outcome::Accepted(Handle(0))
+    );
     let (connector, mut host, time) = Host::new(AddressValidation::Always);
     let first = flush(&mut connect(&connector), TIME).remove(0);
     host.endpoint.tokens.provider().faults().retry_tag = true;
     assert_eq!(host.receive(&first, address(), time), Outcome::Dropped);
+}
+
+/// A client that chose as its identifier the one the endpoint's next Retry would have, as it could only by chance or by knowing the key, gets a Retry from another.
+#[test]
+fn a_retry_never_has_the_clients_identifier() {
+    let (_, mut host, time) = Host::new(AddressValidation::Always);
+    let next = RetryIds::new(&mut Sequence(3)).next(&[]);
+    let initial = crafted(LongPacketType::Initial, &next, &[], DATAGRAM_SIZE);
+    let Outcome::Answer(retry) = host.receive(&initial, address(), time) else {
+        panic!("a Retry");
+    };
+    let mut changed = next.to_vec();
+    changed[RETRY_ID_SIZE - 1] ^= 1;
+    assert_eq!(long_header(&retry).source(), &changed[..]);
 }
 
 #[test]
@@ -705,6 +737,8 @@ fn drops_an_initial_whose_new_identifier_is_taken() {
     let (connector, mut host, time) = Host::new(AddressValidation::Never);
     let (mut twin, _) = generator(2);
     let mut random = Sequence(3);
+    // The endpoint draws its Retry identifiers' key first.
+    random.fill(&mut [0; 16]);
     twin.issue(&[], time.system, &mut random).unwrap();
     let next = twin.issue(&[], time.system, &mut random).unwrap();
     let mut client = connect_to(&connector, next);
