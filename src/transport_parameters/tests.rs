@@ -362,3 +362,77 @@ fn errors_close_with_transport_parameter_error() {
         assert_eq!(error.code(), TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
     }
 }
+
+#[test]
+fn a_server_checks_the_client_initial_source() {
+    let mut parameters = TransportParameters::default();
+    let error = Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
+    assert_eq!(
+        parameters.check_client_connection_ids(&[1; 8]),
+        error,
+        "absent"
+    );
+    parameters.initial_source_connection_id = ConnectionId::new(&[1; 8]);
+    assert_eq!(parameters.check_client_connection_ids(&[1; 8]), Ok(()));
+    assert_eq!(parameters.check_client_connection_ids(&[1; 7]), error);
+    // A zero-length identifier is sent as a zero-length value.
+    parameters.initial_source_connection_id = Some(ConnectionId::EMPTY);
+    assert_eq!(parameters.check_client_connection_ids(b""), Ok(()));
+}
+
+#[test]
+fn a_client_checks_the_server_identifiers_with_and_without_a_retry() {
+    let (initial, original, retry) = ([1; 8], [2; 8], [3; 8]);
+    let error = Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
+    let mut parameters = TransportParameters {
+        initial_source_connection_id: ConnectionId::new(&initial),
+        original_destination_connection_id: ConnectionId::new(&original),
+        ..TransportParameters::default()
+    };
+    assert_eq!(
+        parameters.check_server_connection_ids(&initial, &original, None),
+        Ok(())
+    );
+    assert_eq!(
+        parameters.check_server_connection_ids(&initial, &original, Some(&retry)),
+        error,
+        "absent after a Retry"
+    );
+    parameters.retry_source_connection_id = ConnectionId::new(&retry);
+    assert_eq!(
+        parameters.check_server_connection_ids(&initial, &original, Some(&retry)),
+        Ok(())
+    );
+    assert_eq!(
+        parameters.check_server_connection_ids(&initial, &original, None),
+        error,
+        "present without a Retry"
+    );
+    assert_eq!(
+        parameters.check_server_connection_ids(&initial, &original, Some(&original)),
+        error
+    );
+    assert_eq!(
+        parameters.check_server_connection_ids(&retry, &original, Some(&retry)),
+        error
+    );
+    assert_eq!(
+        parameters.check_server_connection_ids(&initial, &retry, Some(&retry)),
+        error
+    );
+    for absent in [
+        TransportParameters {
+            initial_source_connection_id: None,
+            ..parameters
+        },
+        TransportParameters {
+            original_destination_connection_id: None,
+            ..parameters
+        },
+    ] {
+        assert_eq!(
+            absent.check_server_connection_ids(&initial, &original, Some(&retry)),
+            error
+        );
+    }
+}

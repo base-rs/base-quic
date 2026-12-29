@@ -71,6 +71,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "retry_token"
+path = "fuzz_targets/retry_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "routing"
 path = "fuzz_targets/routing.rs"
 test = false

@@ -241,6 +241,51 @@ impl LongHeaderFields<'_> {
     }
 }
 
+/// The fields of a version 1 or 2 Retry packet before its Retry Token, for a server to write ([RFC 9000 §17.2.5](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2.5)).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetryFields<'a> {
+    /// The version, 1 or 2: that of the client's Initial packet.
+    pub version: Version,
+    /// The destination connection identifier: the source identifier of the client's Initial packet.
+    pub destination: &'a [u8],
+    /// The source connection identifier, the server's choice, which must differ from the destination identifier of the client's Initial packet ([§17.2.5.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2.5.1)).
+    pub source: &'a [u8],
+    /// The four low bits of the first octet, which carry nothing: a server sets them as it likes, and a client ignores them.
+    pub unused_bits: u8,
+}
+
+impl RetryFields<'_> {
+    /// Writes the Retry packet's header at the start of `output`, returning its size, where the Retry Token starts, or `None`, writing nothing, if `output` is too short or a field is invalid: a version other than 1 or 2, an identifier longer than [`ConnectionId::SIZE_LIMIT`], or unused bits beyond the four low ones. The fixed bit is set, since a server sends Retry before it knows whether the client advertised `grease_quic_bit`.
+    ///
+    /// The token and the [Retry Integrity Tag](RETRY_INTEGRITY_TAG_SIZE) follow it: the token is the server's, and must not be empty, and the tag is computed over the packet ([RFC 9001 §5.8](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.8)).
+    #[inline]
+    pub fn encode(&self, output: &mut [u8]) -> Option<usize> {
+        let type_bits = match self.version {
+            Version::V1 => 0b11,
+            // Version 2's Retry type (RFC 9369 §3.2).
+            Version::V2 => 0b00,
+            _ => return None,
+        };
+        if self.destination.len() > ConnectionId::SIZE_LIMIT
+            || self.source.len() > ConnectionId::SIZE_LIMIT
+            || self.unused_bits > 0x0f
+        {
+            return None;
+        }
+        let size = 7 + self.destination.len() + self.source.len();
+        let output = output.get_mut(..size)?;
+        output[0] = 0x80 | FIXED_BIT | type_bits << 4 | self.unused_bits;
+        output[1..5].copy_from_slice(&self.version.0.to_be_bytes());
+        let mut at = 5;
+        for identifier in [self.destination, self.source] {
+            output[at] = identifier.len() as u8;
+            output[at + 1..at + 1 + identifier.len()].copy_from_slice(identifier);
+            at += 1 + identifier.len();
+        }
+        Some(size)
+    }
+}
+
 /// The fields of a version 1 or 2 short header, for a sender to write ([RFC 9000 §17.3.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.3.1)).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShortHeaderFields<'a> {

@@ -1,13 +1,13 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! Walks the coalesced packets of arbitrary datagrams, comparing each version 1 or 2 long header's token, packet bounds and integrity tag with a byte-by-byte reference model of RFC 9000 §17.2, and checking that what a sender writes for the same fields reads back.
+//! Walks the coalesced packets of arbitrary datagrams, comparing each version 1 or 2 long header's token, packet bounds and integrity tag with a byte-by-byte reference model of RFC 9000 §17.2, and checking that what a sender writes for the same fields reads back, Retry packets included.
 
 #![no_main]
 
 use base_quic_wire::{
     ConnectionId, Header, LongHeaderFields, LongPacket, LongPacketError, LongPacketType,
-    RETRY_INTEGRITY_TAG_SIZE, Version,
+    RETRY_INTEGRITY_TAG_SIZE, RetryFields, Version,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -92,8 +92,36 @@ fn model(packet: &[u8]) -> Result<Model, LongPacketError> {
     })
 }
 
+/// Writes a Retry's fields again, with its token and tag, and checks they read back alike, the fixed bit set.
+fn rewrite_retry(packet: &LongPacket<'_>) {
+    let first = packet.header().first_octet();
+    let fields = RetryFields {
+        version: packet.version(),
+        destination: packet.header().destination(),
+        source: packet.header().source(),
+        unused_bits: first & 0x0f,
+    };
+    let mut output = vec![0; packet.packet().len()];
+    let size = fields.encode(&mut output).unwrap();
+    assert_eq!(
+        size,
+        packet.packet().len() - packet.token().len() - RETRY_INTEGRITY_TAG_SIZE
+    );
+    output[size..].copy_from_slice(&packet.packet()[size..]);
+    let Ok(Header::Long(header)) = Header::parse(&output, |_| None) else {
+        panic!("a written Retry reads as long");
+    };
+    let written = LongPacket::parse(header).unwrap();
+    assert_eq!(written.header().first_octet(), first | 0x40);
+    assert_eq!(output[1..], packet.packet()[1..]);
+    assert_eq!(written.token(), packet.token());
+}
+
 /// Writes the fields of `packet` again, with its Length, and checks they read back alike.
 fn rewrite(packet: &LongPacket<'_>) {
+    if packet.packet_type() == LongPacketType::Retry {
+        return rewrite_retry(packet);
+    }
     let first = packet.header().first_octet();
     let fields = LongHeaderFields {
         version: packet.version(),
@@ -106,10 +134,9 @@ fn rewrite(packet: &LongPacket<'_>) {
     };
     let length = packet.packet().len() - packet.packet_number_offset();
     let mut output = [0u8; 1500];
-    let Some(layout) = fields.encode(&mut output) else {
-        assert_eq!(fields.packet_type, LongPacketType::Retry);
-        return;
-    };
+    let layout = fields
+        .encode(&mut output)
+        .expect("the fields of a parsed packet other than Retry are written");
     let size = layout.packet_number_offset() + length;
     if layout.set_length(&mut output, length).is_none() || size > output.len() {
         assert!(length > 16383 || size > output.len());

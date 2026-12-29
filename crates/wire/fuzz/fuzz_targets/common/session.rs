@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! Toy keys and a scripted session for the fuzz targets of `base_quic::crypto`, so that the fuzzer explores the key schedule and reassembly rather than the cipher.
+//! Toy keys and a scripted session for the fuzz targets of `base_quic::crypto` and `base_quic::retry`, so that the fuzzer explores the key schedule, reassembly and tokens rather than the cipher.
 
 use base_endpoint::tls::TlsSession;
 use base_quic::protection::TAG_SIZE;
@@ -11,13 +11,17 @@ use base_quic::tls::{
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The confidentiality limit of every toy key, which the Retry target lowers so that its keys change; the crypto targets keep the default, no limit at all.
+pub static CONFIDENTIALITY_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// A payload key that XORs the payload with its identifier and tags it with a hash of its identifier, the packet number, the header and the ciphertext.
 pub struct Key(pub u64);
 
 impl Key {
     /// A SipHash of the identifier, the packet number, the header and the ciphertext, twice with different prefixes: a changed bit cancels out of no sum, so that a corrupted packet fails as under a real AEAD.
-    fn tag(&self, packet_number: u64, header: &[u8], ciphertext: &[u8]) -> [u8; TAG_SIZE] {
+    pub fn tag(&self, packet_number: u64, header: &[u8], ciphertext: &[u8]) -> [u8; TAG_SIZE] {
         let mut tag = [0; TAG_SIZE];
         for (half, prefix) in tag.as_chunks_mut::<8>().0.iter_mut().zip([0_u8, 1]) {
             let mut hasher = DefaultHasher::new();
@@ -58,7 +62,7 @@ impl PacketKey for Key {
     }
 
     fn confidentiality_limit(&self) -> u64 {
-        u64::MAX
+        CONFIDENTIALITY_LIMIT.load(Ordering::Relaxed)
     }
 
     fn integrity_limit(&self) -> u64 {
