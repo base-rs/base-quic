@@ -230,6 +230,18 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
                 Err(_) => Received::Dropped,
             };
         }
+        self.accept(datagram, destination, original_destination, time)
+    }
+
+    /// Accepts a connection from a client's Initial packet to `destination` at the start of `datagram`, validated with a Retry for `original_destination` if any, unless the packet does not open. Out of line, so that the paths that route or answer keep a small frame.
+    #[inline(never)]
+    fn accept(
+        &mut self,
+        datagram: &mut [u8],
+        destination: ConnectionId,
+        original_destination: Option<ConnectionId>,
+        time: Timestamp,
+    ) -> Received<A::Session> {
         // A Retry token binds the identifier the client sends to, which this endpoint issued for its Retry, so it serves as the connection's own.
         let local_id = match original_destination {
             Some(_) => destination,
@@ -245,6 +257,9 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
         if self.routes.contains_key(&local_id) {
             return Received::Dropped;
         }
+        let Ok(Header::Long(header)) = Header::parse(datagram, |_| None) else {
+            unreachable!("receive parsed the datagram's long header");
+        };
         let Ok(connection) = Connection::accept(
             self.tokens.provider(),
             &header,
@@ -306,10 +321,11 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
 
     #[inline]
     fn routed(&self, destination: &[u8]) -> Option<Handle> {
-        self.routes.get(&ConnectionId::new(destination)?).copied()
+        self.routes.get(destination).copied()
     }
 
-    /// Writes into `output` an Initial packet with a CONNECTION_CLOSE frame carrying `INVALID_TOKEN`, answering the client's Initial packet `opened` describes, at the start of `datagram`, if it opens under the Initial keys for its destination identifier, returning its size. The endpoint keeps no state for it: it is the only packet of that connection the endpoint sends, numbered 0.
+    /// Writes into `output` an Initial packet with a CONNECTION_CLOSE frame carrying `INVALID_TOKEN`, answering the client's Initial packet `opened` describes, at the start of `datagram`, if it opens under the Initial keys for its destination identifier, returning its size. The endpoint keeps no state for it: it is the only packet of that connection the endpoint sends, numbered 0. Out of line, as for [`accept`](Self::accept).
+    #[inline(never)]
     fn close_invalid_token(
         &self,
         opened: Opened,

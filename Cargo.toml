@@ -40,6 +40,10 @@ name = "connection"
 harness = false
 
 [[bench]]
+name = "endpoint"
+harness = false
+
+[[bench]]
 name = "crypto"
 harness = false
 
