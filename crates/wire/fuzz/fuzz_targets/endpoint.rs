@@ -144,7 +144,7 @@ struct Harness {
 }
 
 impl Harness {
-    /// Whether the endpoint refuses the token of a client's Initial packet in `datagram` from `address`, as one marked as a Retry token that is not valid.
+    /// Whether the endpoint refuses the token of a client's Initial packet in `datagram` from `address`, to an identifier of at least 8 bytes, as one marked as a Retry token that is not valid; it drops a shorter identifier before reading its token.
     fn refuses(&self, datagram: &[u8], address: usize) -> bool {
         let Ok(Header::Long(header)) = Header::parse(datagram, |_| None) else {
             return false;
@@ -157,6 +157,7 @@ impl Harness {
         };
         let token = packet.token();
         packet.packet_type() == LongPacketType::Initial
+            && header.destination().len() >= 8
             && is_marked(token)
             && !self.issued.iter().any(|issued| {
                 issued.token == token
