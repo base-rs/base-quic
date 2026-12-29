@@ -11,10 +11,12 @@
 //! - [`protection`]: packet and header protection, in place, with the keys of a [`tls`] provider.
 //! - [`crypto`]: a connection's handshake and keys: its CRYPTO streams, the keys of each encryption level until they are discarded, and 1-RTT key updates.
 //! - [`retry`]: Retry packets, which a server answers a client's first Initial packet with to validate its address, the tokens they carry, and a client's check of them.
+//! - [`ack`]: the packets received in each packet number space, which a connection drops duplicates of and acknowledges, in bounded state.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod ack;
 pub mod crypto;
 mod error;
 pub mod frame;

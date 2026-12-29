@@ -15,6 +15,13 @@ base-quic-wire = { path = ".." }
 libfuzzer-sys = "0.4.13"
 
 [[bin]]
+name = "ack"
+path = "fuzz_targets/ack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "crypto_stream"
 path = "fuzz_targets/crypto_stream.rs"
 test = false

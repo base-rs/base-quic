@@ -28,6 +28,10 @@ default = ["getrandom"]
 getrandom = ["base-quic-wire/getrandom"]
 
 [[bench]]
+name = "ack"
+harness = false
+
+[[bench]]
 name = "crypto"
 harness = false
 

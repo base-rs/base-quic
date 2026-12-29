@@ -88,7 +88,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [crypto_stream, frame, frame_encode, header, key_phase, long_packet, packet_number, protection, retry_token, routing, transport_parameters, var_int, version_negotiation]
+        target: [ack, crypto_stream, frame, frame_encode, header, key_phase, long_packet, packet_number, protection, retry_token, routing, transport_parameters, var_int, version_negotiation]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
