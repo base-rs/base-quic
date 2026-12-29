@@ -608,6 +608,7 @@ impl<S: QuicSession> Connection<S> {
             Level::OneRtt => PacketKind::OneRtt,
         };
         let mut ack_eliciting = false;
+        let mut crypto = false;
         let mut empty = true;
         let mut frames = Frames::new(opened.plaintext);
         loop {
@@ -629,6 +630,7 @@ impl<S: QuicSession> Connection<S> {
                 });
             }
             ack_eliciting |= frame.is_ack_eliciting();
+            crypto |= matches!(frame, Frame::Crypto { .. });
             self.receive_frame(level, frame)
                 .map_err(|stop| match stop {
                     Stop::Error { code, .. } => Stop::Error {
@@ -647,8 +649,11 @@ impl<S: QuicSession> Connection<S> {
             .insert(number, ack_eliciting, time);
         self.idle_start = time;
         self.idle_restart_on_send = true;
-        self.write_handshake()?;
-        self.check_peer_parameters()?;
+        // Only handshake data read gives the session something to write, or the peer's parameters.
+        if crypto {
+            self.write_handshake()?;
+            self.check_peer_parameters()?;
+        }
         Ok(())
     }
 
@@ -1002,7 +1007,10 @@ impl<S: QuicSession> Connection<S> {
             self.close_pending = false;
         }
         self.sent_size = self.sent_size.saturating_add(end as u64);
-        self.release_discarded();
+        // A client's first Handshake packet discarded its Initial keys.
+        if packets[index(Level::Handshake)].is_some() {
+            self.release_discarded();
+        }
         Some(end)
     }
 
