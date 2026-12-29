@@ -13,6 +13,7 @@
 //! - [`retry`]: Retry packets, which a server answers a client's first Initial packet with to validate its address, the tokens they carry, and a client's check of them.
 //! - [`ack`]: the packets received in each packet number space, which a connection drops duplicates of and acknowledges, in bounded state.
 //! - [`connection`]: a connection over datagrams, without I/O: its handshake, the packets that carry it, and how it closes.
+//! - [`endpoint`]: a server's endpoint, without I/O: it routes datagrams to their connections, accepts new ones, and answers the rest with Version Negotiation, a Retry or a close.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -20,6 +21,7 @@
 pub mod ack;
 pub mod connection;
 pub mod crypto;
+pub mod endpoint;
 mod error;
 pub mod frame;
 pub mod protection;

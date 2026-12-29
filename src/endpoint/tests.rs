@@ -1,0 +1,626 @@
+// Released under the MIT License.
+// Copyright, 2026, by Samuel Williams.
+
+use super::*;
+use crate::connection::{ConnectionError, State};
+use crate::support::{self, faulty::Faulty};
+use crate::tls::QuicConnection;
+use crate::wire::{
+    Codepoint, ConnectionIdCodec, IssueError, LongHeader, RoutingConfiguration, ServerId,
+    VersionNegotiation,
+};
+use base_endpoint::tls::{Acceptor, Connector};
+use std::net::Ipv4Addr;
+
+type Peer = Connection<Faulty<QuicConnection>>;
+type Server = Endpoint<Faulty<Acceptor>, Sequence>;
+
+const TIME: Duration = Duration::from_secs(10);
+const LIFETIME: Duration = Duration::from_secs(10);
+/// A wall-clock time after the generator's epoch, before its first tick starts.
+const SYSTEM: Duration = ConnectionIdGenerator::EPOCH
+    .checked_add(Duration::from_secs(100))
+    .unwrap();
+
+/// A random source that repeats for the same seed.
+#[derive(Clone)]
+struct Sequence(u64);
+
+impl RandomSource for Sequence {
+    fn fill(&mut self, output: &mut [u8]) {
+        for byte in output {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            *byte = self.0 as u8;
+        }
+    }
+}
+
+fn address() -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, 50_000))
+}
+
+fn id(byte: u8) -> ConnectionId {
+    ConnectionId::new(&[byte; 8]).unwrap()
+}
+
+const CLIENT_ID: u8 = 1;
+const ORIGINAL_DESTINATION: u8 = 2;
+
+/// A generator of Base's default configuration from `seed`, and the wall-clock time its first tick starts, when it first issues.
+fn generator(seed: u64) -> (ConnectionIdGenerator, Duration) {
+    let codec = ConnectionIdCodec::new(RoutingConfiguration::encrypted(
+        Codepoint::new(1).unwrap(),
+        [7; 16],
+    ))
+    .unwrap();
+    let mut generator = ConnectionIdGenerator::new(
+        codec,
+        ServerId::new(&[0, 0, 1]).unwrap(),
+        SYSTEM,
+        &mut Sequence(seed),
+    )
+    .unwrap();
+    match generator.issue(&[], SYSTEM, &mut Sequence(seed)) {
+        Err(IssueError::NotBefore(start)) => (generator, start),
+        other => panic!("a generator waits for its first tick, not {other:?}"),
+    }
+}
+
+/// A server's endpoint and the connections it accepted, at their handles' indexes.
+struct Host {
+    endpoint: Server,
+    connections: Vec<Option<Box<Peer>>>,
+}
+
+/// What a host did with a datagram.
+#[derive(Debug, Eq, PartialEq)]
+enum Outcome {
+    Connection(Handle),
+    Accepted(Handle),
+    Answer(Vec<u8>),
+    Dropped,
+}
+
+impl Host {
+    fn new(validation: AddressValidation) -> (Faulty<Connector>, Self, Timestamp) {
+        let (connector, acceptor) = support::providers();
+        let tokens = RetryTokens::new(Faulty::new(acceptor), &mut Sequence(1), LIFETIME).unwrap();
+        let (generator, start) = generator(2);
+        let endpoint = Endpoint::new(
+            tokens,
+            generator,
+            Sequence(3),
+            TransportParameters::default(),
+            validation,
+            &[],
+        )
+        .unwrap();
+        let host = Self {
+            endpoint,
+            connections: Vec::new(),
+        };
+        let time = Timestamp {
+            monotonic: TIME,
+            system: start,
+        };
+        (Faulty::new(connector), host, time)
+    }
+
+    /// Passes `datagram` from `address` to the endpoint, and on to the connection it routes to.
+    fn receive(&mut self, datagram: &[u8], address: SocketAddr, time: Timestamp) -> Outcome {
+        let mut datagram = datagram.to_vec();
+        let mut output = [0; DATAGRAM_SIZE];
+        let received = self
+            .endpoint
+            .receive(&mut datagram, address, time, &mut output);
+        let shown = format!("{received:?}");
+        match received {
+            Received::Connection(handle) => {
+                assert_eq!(shown, format!("Connection({handle:?})"));
+                self.connection(handle)
+                    .receive(&mut datagram, time.monotonic);
+                Outcome::Connection(handle)
+            }
+            Received::Accepted(handle, connection) => {
+                assert_eq!(shown, format!("Accepted({handle:?}, ..)"));
+                if self.connections.len() <= handle.index() {
+                    self.connections.resize_with(handle.index() + 1, || None);
+                }
+                assert!(self.connections[handle.index()].is_none());
+                self.connections[handle.index()] = Some(connection);
+                Outcome::Accepted(handle)
+            }
+            Received::Answer(range) => {
+                assert_eq!(shown, format!("Answer({range:?})"));
+                assert!(range.len() <= datagram.len(), "an answer that amplifies");
+                Outcome::Answer(output[range].to_vec())
+            }
+            Received::Dropped => {
+                assert_eq!(shown, "Dropped");
+                Outcome::Dropped
+            }
+        }
+    }
+
+    fn connection(&mut self, handle: Handle) -> &mut Peer {
+        self.connections[handle.index()].as_mut().unwrap()
+    }
+
+    /// Discards the connection with `handle`.
+    fn remove(&mut self, handle: Handle) {
+        self.connections[handle.index()] = None;
+        self.endpoint.remove(handle);
+    }
+}
+
+fn connect_to(connector: &Faulty<Connector>, original_destination: ConnectionId) -> Peer {
+    Connection::connect(
+        connector,
+        "localhost",
+        Version::V1,
+        &TransportParameters::default(),
+        id(CLIENT_ID),
+        original_destination,
+        TIME,
+    )
+    .unwrap()
+}
+
+fn connect(connector: &Faulty<Connector>) -> Peer {
+    connect_to(connector, id(ORIGINAL_DESTINATION))
+}
+
+/// The datagrams `peer` has to send now.
+fn flush(peer: &mut Peer, time: Duration) -> Vec<Vec<u8>> {
+    let mut datagrams = Vec::new();
+    let mut output = [0; DATAGRAM_SIZE];
+    while let Some(size) = peer.send(&mut output, time) {
+        datagrams.push(output[..size].to_vec());
+        assert!(
+            datagrams.len() < 100,
+            "a connection that never stops sending"
+        );
+    }
+    datagrams
+}
+
+/// The count of datagrams of a client's first flight.
+fn flush_size(connector: &Faulty<Connector>) -> usize {
+    flush(&mut connect(connector), TIME).len()
+}
+
+/// Passes a datagram to `client`, as a Retry if it is one.
+fn deliver(client: &mut Peer, connector: &Faulty<Connector>, mut datagram: Vec<u8>) {
+    if !client.receive_retry(connector, &datagram).unwrap() {
+        client.receive(&mut datagram, TIME);
+    }
+}
+
+/// Lets `client` and `host` exchange datagrams until neither has more to send, returning what the host did with each of the client's.
+fn exchange(
+    client: &mut Peer,
+    connector: &Faulty<Connector>,
+    host: &mut Host,
+    time: Timestamp,
+) -> Vec<Outcome> {
+    let mut outcomes = Vec::new();
+    for _ in 0..40 {
+        let mut replies = Vec::new();
+        let from_client = flush(client, time.monotonic);
+        for datagram in &from_client {
+            let outcome = host.receive(datagram, address(), time);
+            if let Outcome::Answer(answer) = &outcome {
+                replies.push(answer.clone());
+            }
+            outcomes.push(outcome);
+        }
+        for connection in host.connections.iter_mut().flatten() {
+            replies.extend(flush(connection, time.monotonic));
+        }
+        if from_client.is_empty() && replies.is_empty() {
+            return outcomes;
+        }
+        for reply in replies {
+            deliver(client, connector, reply);
+        }
+    }
+    panic!("an exchange that never ends");
+}
+
+/// The long header of a datagram's first packet.
+fn long_header(datagram: &[u8]) -> LongHeader<'_> {
+    match Header::parse(datagram, |_| None).unwrap() {
+        Header::Long(header) => header,
+        Header::Short(_) => panic!("a long header"),
+    }
+}
+
+/// A long-header packet of `packet_type` with these identifiers and token and a zero payload, in a datagram padded to `size`.
+fn crafted(packet_type: LongPacketType, destination: &[u8], token: &[u8], size: usize) -> Vec<u8> {
+    let mut datagram = vec![0; size];
+    let layout = LongHeaderFields {
+        version: Version::V1,
+        packet_type,
+        destination,
+        source: &[9; 4],
+        token,
+        packet_number_size: 1,
+        fixed_bit: true,
+    }
+    .encode(&mut datagram)
+    .unwrap();
+    layout.set_length(&mut datagram, 100).unwrap();
+    datagram
+}
+
+/// `datagram` with its first packet's Length field, of two bytes, set to `length`.
+fn with_length(datagram: &[u8], length: u16) -> Vec<u8> {
+    let at = LongPacket::parse(long_header(datagram))
+        .unwrap()
+        .packet_number_offset()
+        - 2;
+    let mut changed = datagram.to_vec();
+    changed[at..at + 2].copy_from_slice(&(0x4000 | length).to_be_bytes());
+    changed
+}
+
+fn assert_established(client: &Peer, server: &Peer) {
+    assert_eq!(client.state(), State::Established);
+    assert!(client.is_handshake_confirmed());
+    assert_eq!(server.state(), State::Established);
+}
+
+#[test]
+fn validates_an_address_then_accepts_and_routes() {
+    let (connector, mut host, time) = Host::new(AddressValidation::Always);
+    let mut client = connect(&connector);
+    let outcomes = exchange(&mut client, &connector, &mut host, time);
+    // Each datagram of the first ClientHello is answered with a Retry; the client follows the first, whose identifier the connection keeps as its own.
+    let first_size = flush_size(&connector);
+    assert!(first_size > 1, "a ClientHello of one datagram tests less");
+    let Outcome::Answer(retry) = &outcomes[0] else {
+        panic!("a Retry, not {:?}", outcomes[0]);
+    };
+    let retry_source = ConnectionId::new(long_header(retry).source()).unwrap();
+    assert!(
+        outcomes[..first_size]
+            .iter()
+            .all(|outcome| matches!(outcome, Outcome::Answer(_)))
+    );
+    assert_eq!(outcomes[first_size], Outcome::Accepted(Handle(0)));
+    assert!(
+        outcomes[first_size + 1..]
+            .iter()
+            .all(|outcome| *outcome == Outcome::Connection(Handle(0)))
+    );
+    let server = host.connections[0].as_ref().unwrap();
+    assert_established(&client, server);
+    assert_eq!(server.local_id(), &retry_source);
+    assert_eq!(host.endpoint.connection_count(), 1);
+    assert!(format!("{:?}", host.endpoint).contains("connection_count: 1"));
+
+    // A 1-RTT packet routes by its short header.
+    client.ping();
+    let ping = flush(&mut client, TIME).remove(0);
+    assert_eq!(
+        host.receive(&ping, address(), time),
+        Outcome::Connection(Handle(0))
+    );
+
+    // Once the connection is removed, its packets are dropped, and removing it again changes nothing.
+    host.remove(Handle(0));
+    host.endpoint.remove(Handle(0));
+    host.endpoint.remove(Handle(7));
+    assert_eq!(host.endpoint.connection_count(), 0);
+    assert_eq!(host.receive(&ping, address(), time), Outcome::Dropped);
+}
+
+#[test]
+fn accepts_without_validation_and_routes_the_clients_identifier() {
+    let (connector, mut host, time) = Host::new(AddressValidation::Never);
+    let mut client = connect(&connector);
+    let first = flush(&mut client, TIME);
+    assert_eq!(
+        host.receive(&first[0], address(), time),
+        Outcome::Accepted(Handle(0))
+    );
+    // The rest of the ClientHello goes to its connection, by the identifier the client chose.
+    for datagram in &first[1..] {
+        assert_eq!(
+            host.receive(datagram, address(), time),
+            Outcome::Connection(Handle(0))
+        );
+    }
+    let server = host.connection(Handle(0));
+    for reply in flush(server, TIME) {
+        deliver(&mut client, &connector, reply);
+    }
+    let outcomes = exchange(&mut client, &connector, &mut host, time);
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| *outcome == Outcome::Connection(Handle(0)))
+    );
+    assert_established(&client, host.connections[0].as_ref().unwrap());
+
+    // A second client takes another handle; once the first is removed, a third takes its handle, and the first's identifiers route nowhere.
+    let mut second = connect_to(&connector, id(5));
+    let first_of_second = flush(&mut second, TIME).remove(0);
+    assert_eq!(
+        host.receive(&first_of_second, address(), time),
+        Outcome::Accepted(Handle(1))
+    );
+    host.remove(Handle(0));
+    assert_eq!(host.endpoint.connection_count(), 1);
+    assert_eq!(
+        host.receive(&first[0], address(), time),
+        Outcome::Accepted(Handle(0))
+    );
+    assert_eq!(host.endpoint.connection_count(), 2);
+}
+
+#[test]
+fn answers_other_versions_with_version_negotiation() {
+    let (connector, mut host, time) = Host::new(AddressValidation::Always);
+    let mut client = connect(&connector);
+    let mut first = flush(&mut client, TIME).remove(0);
+    first[1..5].copy_from_slice(&0x1a2a_3a4a_u32.to_be_bytes());
+    let Outcome::Answer(answer) = host.receive(&first, address(), time) else {
+        panic!("Version Negotiation");
+    };
+    let negotiation = VersionNegotiation::parse(long_header(&answer)).unwrap();
+    assert_eq!(negotiation.destination(), &*id(CLIENT_ID));
+    assert_eq!(negotiation.source(), &*id(ORIGINAL_DESTINATION));
+    assert!(negotiation.versions().eq(VERSIONS));
+    // Not in a datagram too small to start a connection, nor to Version Negotiation itself.
+    assert_eq!(
+        host.receive(&first[..DATAGRAM_SIZE - 1], address(), time),
+        Outcome::Dropped
+    );
+    first[1..5].fill(0);
+    assert_eq!(host.receive(&first, address(), time), Outcome::Dropped);
+    // An identifier longer than version 1 allows routes nowhere, and is answered too.
+    let mut long = vec![0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 21];
+    long.extend([3; 21]);
+    long.push(0);
+    long.resize(DATAGRAM_SIZE, 0);
+    let Outcome::Answer(answer) = host.receive(&long, address(), time) else {
+        panic!("Version Negotiation");
+    };
+    assert_eq!(
+        VersionNegotiation::parse(long_header(&answer))
+            .unwrap()
+            .source(),
+        &[3; 21]
+    );
+}
+
+#[test]
+fn a_client_ignores_version_negotiation_it_should() {
+    let (connector, acceptor) = support::providers();
+    let connector = Faulty::new(connector);
+    let mut tokens = RetryTokens::new(acceptor, &mut Sequence(1), LIFETIME).unwrap();
+    let negotiation = |destination: &[u8], source: &[u8], versions: &[Version]| {
+        let mut output = [0; DATAGRAM_SIZE];
+        let size =
+            VersionNegotiation::encode(&mut output, destination, source, versions, 0).unwrap();
+        output[..size].to_vec()
+    };
+    let other = [Version::reserved(0x0a0a_0a0a)];
+    let ignored = [
+        // Listing the client's version, as an attacker might to downgrade.
+        negotiation(
+            &id(CLIENT_ID),
+            &id(ORIGINAL_DESTINATION),
+            &[Version::V2, Version::V1],
+        ),
+        // For another connection.
+        negotiation(&id(9), &id(ORIGINAL_DESTINATION), &other),
+        negotiation(&id(CLIENT_ID), &id(9), &other),
+        // Listing no versions.
+        negotiation(&id(CLIENT_ID), &id(ORIGINAL_DESTINATION), &other)[..23].to_vec(),
+    ];
+    let mut client = connect(&connector);
+    let first = flush(&mut client, TIME);
+    for mut datagram in ignored {
+        client.receive(&mut datagram, TIME);
+        assert_eq!(client.state(), State::Handshaking);
+    }
+    // Nor after a Retry.
+    let valid = negotiation(&id(CLIENT_ID), &id(ORIGINAL_DESTINATION), &other);
+    let mut output = [0; DATAGRAM_SIZE];
+    let retry = tokens
+        .retry(
+            &mut Sequence(4),
+            &long_header(&first[0]),
+            &id(4),
+            address(),
+            TIME,
+            &mut output,
+        )
+        .unwrap();
+    assert!(client.receive_retry(&connector, retry).unwrap());
+    client.receive(&mut valid.clone(), TIME);
+    assert_eq!(client.state(), State::Handshaking);
+
+    // Nor once the server has been heard.
+    let (connector, mut host, time) = Host::new(AddressValidation::Never);
+    let mut client = connect(&connector);
+    let first = flush(&mut client, TIME).remove(0);
+    host.receive(&first, address(), time);
+    for reply in flush(host.connection(Handle(0)), TIME) {
+        deliver(&mut client, &connector, reply);
+    }
+    client.receive(&mut valid.clone(), TIME);
+    assert_eq!(client.state(), State::Handshaking);
+
+    // A server's connection reads none.
+    host.connection(Handle(0)).receive(&mut valid.clone(), TIME);
+    assert_eq!(host.connection(Handle(0)).state(), State::Handshaking);
+
+    // A client that has heard nothing else gives up.
+    let mut client = connect(&connector);
+    flush(&mut client, TIME);
+    client.receive(&mut valid.clone(), TIME);
+    assert_eq!(client.state(), State::Closed);
+    assert_eq!(client.error(), Some(&ConnectionError::VersionNegotiation));
+}
+
+/// A client that followed a Retry from `host`, and the datagram that carries its token.
+fn retried(connector: &Faulty<Connector>, host: &mut Host, time: Timestamp) -> (Peer, Vec<u8>) {
+    let mut client = connect(connector);
+    let first = flush(&mut client, TIME).remove(0);
+    let Outcome::Answer(retry) = host.receive(&first, address(), time) else {
+        panic!("a Retry");
+    };
+    deliver(&mut client, connector, retry);
+    let second = flush(&mut client, TIME).remove(0);
+    (client, second)
+}
+
+#[test]
+fn closes_on_an_invalid_token() {
+    let (connector, mut host, time) = Host::new(AddressValidation::Always);
+    let (mut client, second) = retried(&connector, &mut host, time);
+    let elsewhere = SocketAddr::from((Ipv4Addr::LOCALHOST, 50_001));
+    // Returned from another address, the token is refused, with a close the client reads.
+    let Outcome::Answer(close) = host.receive(&second, elsewhere, time) else {
+        panic!("a close");
+    };
+    assert_eq!(host.endpoint.connection_count(), 0);
+    deliver(&mut client, &connector, close);
+    assert_eq!(client.state(), State::Draining);
+    let Some(ConnectionError::Remote(close)) = client.error() else {
+        panic!("a close from the server, not {:?}", client.error());
+    };
+    assert_eq!(close.error_code, TransportErrorCode::INVALID_TOKEN.0);
+
+    // Not if the packet does not open, nor is too short to, nor if the provider fails.
+    let mut altered = second.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    assert_eq!(host.receive(&altered, elsewhere, time), Outcome::Dropped);
+    host.endpoint.tokens.provider().faults().initial_keys = true;
+    assert_eq!(host.receive(&second, elsewhere, time), Outcome::Dropped);
+    let mut faults = host.endpoint.tokens.provider().faults();
+    faults.initial_keys = false;
+    faults.seal = true;
+    drop(faults);
+    assert_eq!(host.receive(&second, elsewhere, time), Outcome::Dropped);
+}
+
+#[test]
+fn drops_what_starts_no_connection() {
+    let (connector, mut host, time) = Host::new(AddressValidation::Always);
+    let mut client = connect(&connector);
+    let first = flush(&mut client, TIME).remove(0);
+    let dropped = [
+        Vec::new(),
+        // A short header for no connection.
+        vec![0x40; 40],
+        // An Initial packet in a datagram too small.
+        first[..DATAGRAM_SIZE - 1].to_vec(),
+        // Long headers that are not Initial, to an identifier shorter than a client's first, or that do not parse.
+        crafted(LongPacketType::Handshake, &id(3), &[], DATAGRAM_SIZE),
+        crafted(LongPacketType::Initial, &[3; 7], &[], DATAGRAM_SIZE),
+        with_length(&first, 0x3fff),
+    ];
+    for datagram in &dropped {
+        assert_eq!(host.receive(datagram, address(), time), Outcome::Dropped);
+    }
+    // Nor are any of those answered by a server that does not validate addresses, which also drops an Initial packet that does not open, or that it cannot start a session for.
+    let (_, mut host, time) = Host::new(AddressValidation::Never);
+    let mut altered = first.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    for datagram in dropped.iter().chain([&altered]) {
+        assert_eq!(host.receive(datagram, address(), time), Outcome::Dropped);
+    }
+    host.endpoint.tokens.provider().faults().start = true;
+    assert_eq!(host.receive(&first, address(), time), Outcome::Dropped);
+    assert_eq!(host.endpoint.connection_count(), 0);
+}
+
+#[test]
+fn drops_what_it_cannot_issue_an_identifier_or_retry_for() {
+    for validation in [AddressValidation::Always, AddressValidation::Never] {
+        let (connector, mut host, time) = Host::new(validation);
+        let mut client = connect(&connector);
+        let first = flush(&mut client, TIME).remove(0);
+        let early = Timestamp {
+            system: SYSTEM,
+            ..time
+        };
+        assert_eq!(host.receive(&first, address(), early), Outcome::Dropped);
+    }
+    let (connector, mut host, time) = Host::new(AddressValidation::Always);
+    let first = flush(&mut connect(&connector), TIME).remove(0);
+    host.endpoint.tokens.provider().faults().retry_tag = true;
+    assert_eq!(host.receive(&first, address(), time), Outcome::Dropped);
+}
+
+#[test]
+fn retries_a_token_from_elsewhere() {
+    let (_, mut host, time) = Host::new(AddressValidation::Always);
+    let initial = crafted(
+        LongPacketType::Initial,
+        &id(3),
+        b"another server's",
+        DATAGRAM_SIZE,
+    );
+    let Outcome::Answer(retry) = host.receive(&initial, address(), time) else {
+        panic!("a Retry");
+    };
+    assert_eq!(
+        LongPacket::parse(long_header(&retry))
+            .unwrap()
+            .packet_type(),
+        LongPacketType::Retry
+    );
+}
+
+#[test]
+fn drops_an_initial_whose_new_identifier_is_taken() {
+    // A client that chose as its identifier the one the endpoint issues next, as it could only by chance, or by predicting them.
+    let (connector, mut host, time) = Host::new(AddressValidation::Never);
+    let (mut twin, _) = generator(2);
+    let mut random = Sequence(3);
+    twin.issue(&[], time.system, &mut random).unwrap();
+    let next = twin.issue(&[], time.system, &mut random).unwrap();
+    let mut client = connect_to(&connector, next);
+    let first = flush(&mut client, TIME).remove(0);
+    assert_eq!(
+        host.receive(&first, address(), time),
+        Outcome::Accepted(Handle(0))
+    );
+    let first = flush(&mut connect_to(&connector, id(5)), TIME).remove(0);
+    assert_eq!(host.receive(&first, address(), time), Outcome::Dropped);
+    assert_eq!(host.endpoint.connection_count(), 1);
+}
+
+#[test]
+fn checks_its_configuration() {
+    let (_, acceptor) = support::providers();
+    let endpoint = |server_use: &[u8], parameters: TransportParameters| {
+        Endpoint::new(
+            RetryTokens::new(acceptor.clone(), &mut Sequence(1), LIFETIME).unwrap(),
+            generator(2).0,
+            Sequence(3),
+            parameters,
+            AddressValidation::Never,
+            server_use,
+        )
+        .map(drop)
+        .map_err(|error| error.kind())
+    };
+    assert_eq!(
+        endpoint(&[1], TransportParameters::default()),
+        Err(io::ErrorKind::InvalidInput)
+    );
+    let streams = TransportParameters {
+        initial_max_streams_bidi: 1,
+        ..TransportParameters::default()
+    };
+    assert_eq!(endpoint(&[], streams), Err(io::ErrorKind::InvalidInput));
+    assert_eq!(endpoint(&[], TransportParameters::default()), Ok(()));
+}

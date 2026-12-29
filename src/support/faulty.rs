@@ -13,11 +13,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Where a provider, and the sessions and keys it makes, fail.
 #[derive(Default)]
-pub(super) struct Faults {
+pub(crate) struct Faults {
     /// `connect` and `accept` fail.
     pub start: bool,
-    /// `initial_keys` succeeds this many more times and then fails; without a count it does not fail.
-    pub initial_keys: Option<u32>,
+    /// `initial_keys` fails.
+    pub initial_keys: bool,
     pub retry_tag: bool,
     pub seal: bool,
     /// Every key's integrity limit, instead of the provider's.
@@ -27,7 +27,7 @@ pub(super) struct Faults {
 }
 
 /// A provider, session or packet key around `inner`.
-pub(super) struct Faulty<T> {
+pub(crate) struct Faulty<T> {
     pub inner: T,
     faults: Arc<Mutex<Faults>>,
 }
@@ -68,11 +68,8 @@ impl<T> Faulty<T> {
         &self,
         keys: io::Result<Keys<P, H>>,
     ) -> io::Result<Keys<Faulty<P>, H>> {
-        if let Some(count) = &mut self.faults().initial_keys {
-            let Some(left) = count.checked_sub(1) else {
-                return Err(io::Error::other("no initial keys"));
-            };
-            *count = left;
+        if self.faults().initial_keys {
+            return Err(io::Error::other("no initial keys"));
         }
         keys.map(|keys| self.keys(keys))
     }
@@ -91,7 +88,7 @@ impl<T> Faulty<T> {
             .clone()
             .unwrap_or_else(|| parameters.to_vec());
         drop(faults);
-        Ok(self.wrap(start(&parameters)?))
+        start(&parameters).map(|session| self.wrap(session))
     }
 }
 
@@ -147,6 +144,17 @@ impl<A: QuicAccept> QuicAccept for Faulty<A> {
             transport_parameters,
         )
     }
+
+    fn retry_integrity_tag(
+        &self,
+        version: Version,
+        pseudo_packet: &[u8],
+    ) -> io::Result<[u8; TAG_SIZE]> {
+        if self.faults().retry_tag {
+            return Err(io::Error::other("no retry tag"));
+        }
+        self.inner.retry_integrity_tag(version, pseudo_packet)
+    }
 }
 
 impl<S: TlsSession> TlsSession for Faulty<S> {
@@ -190,8 +198,7 @@ impl<S: QuicSession> QuicSession for Faulty<S> {
     }
 
     fn next_packet_keys(&mut self) -> Option<PacketKeys<Self::PacketKey>> {
-        let keys = self.inner.next_packet_keys()?;
-        Some(PacketKeys {
+        self.inner.next_packet_keys().map(|keys| PacketKeys {
             local: self.wrap(keys.local),
             remote: self.wrap(keys.remote),
         })

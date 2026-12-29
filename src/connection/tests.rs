@@ -4,14 +4,13 @@
 use super::*;
 use crate::retry::RetryTokens;
 use crate::support;
+use crate::support::faulty::Faulty;
 use crate::tls::QuicConnection;
 use crate::transport_parameters::PreferredAddress;
 use crate::wire::SystemRandom;
 use base_endpoint::tls::{Acceptor, Connector, TlsSession};
-use faulty::Faulty;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
-mod faulty;
 mod quinn;
 
 const TIME: Duration = Duration::from_secs(10);
@@ -1093,8 +1092,8 @@ fn a_provider_that_fails_fails_the_constructors() {
     assert!(connect() && accept());
     connector.faults().start = false;
     acceptor.faults().start = false;
-    connector.faults().initial_keys = Some(0);
-    acceptor.faults().initial_keys = Some(0);
+    connector.faults().initial_keys = true;
+    acceptor.faults().initial_keys = true;
     assert!(connect() && accept());
 }
 
@@ -1124,7 +1123,7 @@ fn a_provider_that_fails_fails_a_retry() {
     connector.faults().retry_tag = true;
     assert!(client.receive_retry(&connector, retry).is_err());
     connector.faults().retry_tag = false;
-    connector.faults().initial_keys = Some(0);
+    connector.faults().initial_keys = true;
     assert!(client.receive_retry(&connector, retry).is_err());
     assert_eq!(client.retry_source, None);
 }

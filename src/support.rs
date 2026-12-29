@@ -8,6 +8,8 @@ use crate::tls::{Level, QuicConnection};
 use crate::wire::PacketNumber;
 use base_endpoint::tls::{Acceptor, Configuration, Connector, Identity, TrustStore};
 
+pub(crate) mod faulty;
+
 /// A client and a server of the default provider, the client trusting the server's self-signed certificate for `localhost`.
 pub(crate) fn providers() -> (Connector, Acceptor) {
     providers_for(vec!["localhost".to_owned()])

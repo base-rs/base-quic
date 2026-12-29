@@ -157,6 +157,11 @@ impl<A: QuicAccept> RetryTokens<A> {
         })
     }
 
+    /// The provider, whose AEAD seals the tokens and which computes Retry tags.
+    pub fn provider(&self) -> &A {
+        &self.provider
+    }
+
     /// Writes into `output` a Retry answering `initial`, the long header of a client's Initial packet from `address`, returning the Retry, which starts [`PSEUDO_PACKET_PREFIX_SIZE`] bytes into `output`: the bytes before it hold the pseudo-packet's prefix, so that the provider computes the tag without a copy. The Retry's source identifier is `source`, the server's choice, to which the client sends its next Initial packets, and its unused bits are four of the token's tag.
     ///
     /// `time` is the caller's monotonic clock, as a duration since an epoch that stays the same for the life of these keys, such as when they were made; callers that share these keys share the clock, and may lag one another by less than the lifetime. `random` gives the next key's secret once the current key has sealed as many tokens as it may, and must be unpredictable, as for [`new`](Self::new).

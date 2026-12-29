@@ -11,7 +11,7 @@
 //!
 //! # So far
 //!
-//! There is no loss recovery: nothing lost is sent again, and the probe timeout is RFC 9002's before any round trip is measured. Streams and DATAGRAM frames are not yet carried, so a connection advertises none, and closes when the peer sends one. Connection identifiers beyond the first, paths, tokens for later connections and version negotiation come later.
+//! There is no loss recovery: nothing lost is sent again, and the probe timeout is RFC 9002's before any round trip is measured. Streams and DATAGRAM frames are not yet carried, so a connection advertises none, and closes when the peer sends one. Connection identifiers beyond the first, paths, tokens for later connections and compatible version negotiation ([RFC 9368](https://www.rfc-editor.org/rfc/rfc9368.html)) come later: a client that receives Version Negotiation closes, and connecting again with another version is its caller's.
 
 use crate::TransportErrorCode;
 use crate::ack::ReceivedPackets;
@@ -24,7 +24,7 @@ use crate::transport_parameters::{Role, TransportParameters};
 use crate::wire::{
     ConnectionId, Header, LongHeader, LongHeaderFields, LongHeaderLayout, LongPacket,
     LongPacketType, MINIMUM_INITIAL_DATAGRAM_SIZE, PacketNumber, ShortHeaderFields, VarInt,
-    Version,
+    Version, VersionNegotiation,
 };
 use std::io;
 use std::time::Duration;
@@ -85,6 +85,8 @@ pub enum ConnectionError {
     Remote(Close),
     /// Nothing arrived for the idle timeout ([RFC 9000 §10.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-10.1)).
     IdleTimeout,
+    /// The server answered a client with Version Negotiation that did not list the client's version ([RFC 9000 §6.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-6.2)). The versions it listed are in that datagram, which [`VersionNegotiation::parse`] reads.
+    VersionNegotiation,
 }
 
 /// Where a connection is in closing.
@@ -321,6 +323,11 @@ impl<S: QuicSession> Connection<S> {
         Ok(connection)
     }
 
+    /// Whether the connection processed a packet: one opened, whether or not it broke a rule. A server's connection that has not, after the datagram it was accepted from, holds nothing from the client.
+    pub(crate) fn has_processed(&self) -> bool {
+        !matches!(self.phase, Phase::Open) || self.spaces[0].received.largest().is_some()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         crypto: Crypto<S>,
@@ -432,6 +439,13 @@ impl<S: QuicSession> Connection<S> {
             }
             Phase::Draining { .. } | Phase::Closed => return,
         }
+        if self.role == Role::Client
+            && let Ok(Header::Long(header)) = Header::parse(datagram, |_| None)
+            && header.version() == Version::NEGOTIATION
+        {
+            self.receive_version_negotiation(header);
+            return;
+        }
         let mut rest = datagram;
         while !rest.is_empty() {
             let Some(located) = self.locate(rest, size) else {
@@ -446,6 +460,26 @@ impl<S: QuicSession> Connection<S> {
             }
             rest = after;
         }
+    }
+
+    /// Takes a Version Negotiation packet a client received, which ends the connection attempt unless it lists the client's version, or the client has processed another packet from the server, a Retry or an Initial, or it does not answer the client's first Initial packets: its destination identifier is the client's source, and its source identifier the client's original destination ([RFC 9000 §6.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-6.2), [§17.2.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2.1)).
+    fn receive_version_negotiation(&mut self, header: LongHeader<'_>) {
+        if self.server_heard || self.retry_source.is_some() {
+            return;
+        }
+        let Ok(negotiation) = VersionNegotiation::parse(header) else {
+            return;
+        };
+        if negotiation.destination() != &*self.local_id
+            || negotiation.source() != &*self.original_destination
+            || negotiation
+                .versions()
+                .any(|version| version == self.version)
+        {
+            return;
+        }
+        self.phase = Phase::Closed;
+        self.error = Some(ConnectionError::VersionNegotiation);
     }
 
     /// Takes a client's datagram that starts with a Retry packet, which it accepts if `connector`, the one the connection started with, verifies its integrity tag, and the connection has accepted no Retry and heard nothing else from the server ([RFC 9000 §17.2.5.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2.5.2)). It then sends its Initial packets to the Retry's source identifier with the Retry's token and new Initial keys, sending its handshake data again from the start, and goes on numbering its packets. Returns whether it accepted the Retry.
@@ -1222,6 +1256,19 @@ fn encode_close(close: &Close, level: Level, output: &mut [u8]) -> Option<usize>
 /// The size of `value`'s shortest variable-length encoding.
 fn var_int_size(value: u64) -> usize {
     VarInt::new(value).map_or(VarInt::SIZE_LIMIT, VarInt::size)
+}
+
+/// Checks that a server's connections accept `parameters`, as [`Connection::accept`] does, with the connection identifiers it sets at their longest.
+pub(crate) fn check_server_parameters(parameters: &TransportParameters) -> io::Result<()> {
+    let longest = Some(
+        ConnectionId::new(&[0; ConnectionId::SIZE_LIMIT])
+            .expect("20 bytes is an identifier's size limit"),
+    );
+    let mut parameters = *parameters;
+    parameters.original_destination_connection_id = longest;
+    parameters.initial_source_connection_id = longest;
+    parameters.retry_source_connection_id = longest;
+    encode_parameters(&parameters, &mut [0; PARAMETERS_SIZE_LIMIT]).map(drop)
 }
 
 /// Encodes `parameters` into `output`, returning the bytes written.
