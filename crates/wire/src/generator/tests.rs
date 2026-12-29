@@ -2,8 +2,8 @@
 // Copyright, 2026, by Samuel Williams.
 
 use super::{
-    ClockBehind, ConnectionIdGenerator, GeneratorError, IssueError, NonceSequence, Remaining,
-    TICK_BITS, mix, random_key,
+    BATCH_LENGTH, ClockBehind, ConnectionIdGenerator, GeneratorError, IssueError, NonceSequence,
+    Prepared, Remaining, TICK_BITS, mix, random_key,
 };
 use crate::{
     Codepoint, ConnectionId, ConnectionIdCodec, ConnectionIdCodecs, RoutingConfiguration, ServerId,
@@ -219,7 +219,9 @@ fn checks_sizes_and_the_clock() {
         Err(IssueError::ServerUseSize)
     );
     assert!(generator.issue(&[0], before, &mut random).is_ok());
+    // Every count used, and none prepared.
     generator.nonces.next = 1 << generator.nonces.bits;
+    generator.prepared = Prepared::NONE;
     assert_eq!(
         generator.issue(&[0], before, &mut random),
         Err(IssueError::Exhausted)
@@ -407,6 +409,82 @@ fn renews_its_tick_when_the_count_runs_out() {
     }
     assert_ne!(orders[0], orders[1]);
     assert_ne!(orders[1], orders[2]);
+}
+
+/// Prepared in batches, a generator's nonces are the ones it writes one at a time, with and without a tick, and so are its counts left.
+#[test]
+fn batches_issue_the_nonces_of_one_at_a_time() {
+    let server_id = ServerId::new(&[7, 8, 9]).unwrap();
+    for (codec, time) in [
+        (codec(3, 8, 1, KEY), at(41, 0)),
+        (codec(3, 8, 0, ServerIdProtection::ClearText), EPOCH),
+    ] {
+        // The same source, so the same permutation key and tick.
+        let make = || {
+            ConnectionIdGenerator::new(codec.clone(), server_id, at(40, 0), &mut Sequence(5))
+                .unwrap()
+        };
+        let (mut batched, mut single) = (make(), make());
+        let server_use = &[0x44][..codec.configuration().server_use_size];
+        for issued in 0..3 * BATCH_LENGTH {
+            let identifier = batched.issue(server_use, time, &mut Sequence(9)).unwrap();
+            assert_eq!(
+                &identifier[identifier.len() - server_use.len()..],
+                server_use
+            );
+            let mut nonce = [0u8; 8];
+            single
+                .nonces
+                .next(&mut nonce, time, &mut Sequence(9))
+                .unwrap();
+            assert_eq!(
+                codec.decode(&identifier).unwrap().nonce(),
+                nonce,
+                "{issued}"
+            );
+            if batched.nonces.ticks.is_none() {
+                assert_eq!(batched.remaining(time), single.remaining(time));
+            }
+        }
+        assert_eq!(
+            format!("{batched:?}").split("count: ").nth(1),
+            format!("{single:?}").split("count: ").nth(1)
+        );
+    }
+}
+
+/// Prepared identifiers wait for their tick: a clock read before it issues one at a time from the counts after them, and when that renews the tick, they are dropped, so that no identifier of an earlier tick follows one of a later.
+#[test]
+fn prepared_identifiers_wait_for_their_tick() {
+    let codec = codec(3, 8, 0, KEY);
+    let server_id = ServerId::new(&[7, 8, 9]).unwrap();
+    let mut random = Sequence(57);
+    let (mut generator, start) = started(&codec, server_id, at(40, 0), &mut random);
+    generator.nonces = NonceSequence::timed(random_key(&mut random), 4, 41, TICK_BITS, at(40, 0));
+    let mut seen = BTreeSet::new();
+    let mut ticks = Vec::new();
+    let mut issue = |generator: &mut ConnectionIdGenerator, time, random: &mut Sequence| {
+        let identifier = generator.issue(&[], time, random).unwrap();
+        let nonce = codec.decode(&identifier).unwrap().nonce().to_vec();
+        ticks.push(tick_of(&nonce, TICK_BITS));
+        assert!(seen.insert(nonce), "a nonce repeats");
+    };
+    // The first prepares eight, and issues one.
+    issue(&mut generator, start, &mut random);
+    assert_eq!(generator.prepared.length(), BATCH_LENGTH - 1);
+    // Hours back, the clock reads before the tick: the counts after the prepared ones are issued, then the tick renews.
+    let back = start - Duration::from_secs(7200);
+    for _ in 0..9 {
+        issue(&mut generator, back, &mut random);
+    }
+    assert_eq!(generator.prepared.length(), 0);
+    assert_eq!(generator.clock_behind().count, 9);
+    for _ in 0..2 * BATCH_LENGTH {
+        issue(&mut generator, at(50, 0), &mut random);
+    }
+    assert_eq!(ticks.iter().filter(|&&tick| tick == 41).count(), 9);
+    assert!(ticks[9..].iter().all(|&tick| tick > 41), "{ticks:?}");
+    assert!(ticks.is_sorted());
 }
 
 /// SplitMix64's finaliser, which masks the tick, is the published one: the first output of SplitMix64 seeded with zero.

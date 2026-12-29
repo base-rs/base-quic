@@ -3,6 +3,7 @@
 
 //! Issuing connection identifiers: routable ones for servers ([QUIC-LB §5.4](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-5.4), [§8.6](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-8.6)), and random or unroutable ones.
 
+use crate::routing::PLAINTEXT_SIZE_LIMIT;
 use crate::{ConnectionId, ConnectionIdCodec, RandomSource, ServerId, ServerIdProtection};
 use aes::{
     Aes128,
@@ -24,6 +25,9 @@ const TICK_BITS: u32 = 32;
 
 /// The furthest ahead of the wall clock a tick may start for a generator to wait for it: a generator's first tick starts within a second of the clock, as does a tick renewed within its second, so a tick further ahead means the clock stepped back. It is also how much older than the reading a tick was chosen from a reading may be and still be taken as one that arrived late rather than as a step back.
 const WAIT_LIMIT: Duration = Duration::from_secs(1);
+
+/// The count of identifiers a generator prepares at once. One takes about a dozen AES blocks, each waiting on the one before, so the processor runs several side by side in about the time of one.
+const BATCH_LENGTH: usize = 8;
 
 /// Issues a server's routable identifiers under one configuration, never repeating a nonce.
 ///
@@ -47,11 +51,36 @@ const WAIT_LIMIT: Duration = Duration::from_secs(1);
 ///
 /// In every case the random source passed to [`new`](Self::new) and [`issue`](Self::issue) must be unpredictable and differ for every instance; a seeded source, as in a simulation, repeats every nonce when its seed and the clock repeat.
 ///
+/// It prepares identifiers eight at a time, so that their AES work runs side by side, and issues them in order. It issues a prepared one only at a reading no earlier than the start of its tick, otherwise issuing one at a time from the counts after the prepared ones, and drops those prepared when that renews the tick. So its identifiers are those it would issue one at a time, but for the first octet's random bits, and their order within a tick.
+///
 /// The most significant bit of every nonce is clear: identifiers with it set are left to a router that issues them on a server's behalf, as a Retry service does. The routing design reserves it only for codepoints with Retry offload; until configurations say which those are, it is reserved on every codepoint, halving the nonce space.
 pub struct ConnectionIdGenerator {
     codec: ConnectionIdCodec,
     server_id: ServerId,
     nonces: NonceSequence,
+    prepared: Prepared,
+}
+
+/// Identifiers a generator prepared, which it issues in order: their first octet, server identifier and nonce, encrypted, without the server's bytes, which each issue writes after them.
+struct Prepared {
+    identifiers: [[u8; ConnectionId::SIZE_LIMIT]; BATCH_LENGTH],
+    /// The next to issue, [`BATCH_LENGTH`] once all are issued.
+    next: usize,
+    /// The start of the tick their nonces carry, before which they are not issued, or zero without one.
+    start: Duration,
+}
+
+impl Prepared {
+    const NONE: Self = Self {
+        identifiers: [[0; ConnectionId::SIZE_LIMIT]; BATCH_LENGTH],
+        next: BATCH_LENGTH,
+        start: Duration::ZERO,
+    };
+
+    /// The count not yet issued.
+    fn length(&self) -> usize {
+        BATCH_LENGTH - self.next
+    }
 }
 
 impl ConnectionIdGenerator {
@@ -86,6 +115,7 @@ impl ConnectionIdGenerator {
             codec,
             server_id,
             nonces,
+            prepared: Prepared::NONE,
         })
     }
 
@@ -101,7 +131,10 @@ impl ConnectionIdGenerator {
 
     /// How much is left at the wall-clock `time` before the nonces run out, after which the server must change configuration or issue [unroutable](ConnectionId::unroutable) identifiers: the time before the ticks run out, or for nonces without a tick, the number of identifiers.
     pub fn remaining(&self, time: Duration) -> Remaining {
-        self.nonces.remaining(time)
+        match self.nonces.remaining(time) {
+            Remaining::Count(count) => Remaining::Count(count + self.prepared.length() as u64),
+            remaining => remaining,
+        }
     }
 
     /// The identifiers issued while the wall clock read more than a second before their tick's start, as after the clock stepped back, since the generator was made, for an endpoint to count and log.
@@ -126,9 +159,24 @@ impl ConnectionIdGenerator {
         if server_use.len() != configuration.server_use_size {
             return Err(IssueError::ServerUseSize);
         }
+        if self.prepared.next == BATCH_LENGTH {
+            self.prepare(time, random);
+        }
+        if self.prepared.next < BATCH_LENGTH && time >= self.prepared.start {
+            let mut bytes = self.prepared.identifiers[self.prepared.next];
+            self.prepared.next += 1;
+            let size = self.codec.connection_id_size();
+            bytes[size - server_use.len()..size].copy_from_slice(server_use);
+            return Ok(ConnectionId::from_parts(bytes, size));
+        }
+        // Prepared identifiers are left only while the clock reads before their tick, which this issue may renew.
+        let tick = self.nonces.ticks.map(|ticks| ticks.tick);
         let mut nonce = [0u8; 18];
-        let nonce = &mut nonce[..configuration.nonce_size];
+        let nonce = &mut nonce[..self.codec.configuration().nonce_size];
         self.nonces.next(nonce, time, random)?;
+        if self.nonces.ticks.map(|ticks| ticks.tick) != tick {
+            self.prepared.next = BATCH_LENGTH;
+        }
         let mut random_bits = [0u8; 1];
         random.fill(&mut random_bits);
         let identifier = self
@@ -136,6 +184,29 @@ impl ConnectionIdGenerator {
             .encode(&self.server_id, nonce, random_bits[0], server_use);
         // The sizes of the server identifier, nonce and server's bytes are the configuration's, checked above.
         Ok(identifier.expect("the generator's sizes are its configuration's"))
+    }
+}
+
+impl ConnectionIdGenerator {
+    /// Prepares the next [`BATCH_LENGTH`] identifiers, if issuing each at the wall-clock `time` would write its nonce on the current tick without waiting, renewing it or running out; otherwise leaves none prepared, for [`issue`](Self::issue) to issue one at a time.
+    fn prepare(&mut self, time: Duration, random: &mut impl RandomSource) {
+        let nonce_size = self.codec.configuration().nonce_size;
+        let mut nonces = [[0u8; PLAINTEXT_SIZE_LIMIT]; BATCH_LENGTH];
+        let Some(start) = self
+            .nonces
+            .next_batch(&mut nonces, nonce_size, time, random)
+        else {
+            return;
+        };
+        let mut random_bits = [0u8; BATCH_LENGTH];
+        random.fill(&mut random_bits);
+        self.prepared = Prepared {
+            identifiers: self
+                .codec
+                .encode_batch(&self.server_id, &nonces, &random_bits),
+            next: 0,
+            start,
+        };
     }
 }
 
@@ -147,7 +218,7 @@ impl fmt::Debug for ConnectionIdGenerator {
             .field("server_id", &self.server_id)
             .field("tick", &self.nonces.ticks.map(|ticks| ticks.tick))
             // Within the current tick, for nonces with one.
-            .field("count", &self.nonces.next)
+            .field("count", &(self.nonces.next - self.prepared.length() as u64))
             .field("clock_behind", &self.nonces.behind)
             .finish()
     }
@@ -309,12 +380,7 @@ impl NonceSequence {
             }
             let value = self.permute(self.next);
             self.next += 1;
-            let counted = nonce.len().min(8);
-            let (prefix, counter) = nonce.split_at_mut(nonce.len() - counted);
-            random.fill(prefix);
-            counter.copy_from_slice(&value.to_be_bytes()[8 - counted..]);
-            // The most significant bit is a router's; a count of fewer than eight bytes already leaves it clear.
-            nonce[0] &= 0x7f;
+            write_untimed(nonce, value, random);
             return Ok(());
         };
         if self.next >> self.bits != 0 {
@@ -372,6 +438,55 @@ impl NonceSequence {
     fn write(&mut self, nonce: &mut [u8], ticks: Ticks, random: &mut impl RandomSource) {
         let value = self.permute(self.next);
         self.next += 1;
+        self.write_timed(nonce, ticks, value, random);
+    }
+
+    /// Writes the next `N` nonces of `size` bytes into the starts of `nonces`, if [`next`](Self::next) at the wall-clock `time` would write each without waiting, renewing its tick or running out, returning the start of their tick, or zero without one; otherwise writes nothing and returns `None`.
+    fn next_batch<const N: usize>(
+        &mut self,
+        nonces: &mut [[u8; PLAINTEXT_SIZE_LIMIT]; N],
+        size: usize,
+        time: Duration,
+        random: &mut impl RandomSource,
+    ) -> Option<Duration> {
+        if self.next + N as u64 > 1 << self.bits {
+            return None;
+        }
+        let start = match self.ticks {
+            Some(ticks) => {
+                let start = ConnectionIdGenerator::EPOCH + Duration::from_secs(ticks.tick);
+                if ticks.tick >> ticks.bits != 0 || time < start {
+                    return None;
+                }
+                start
+            }
+            None => Duration::ZERO,
+        };
+        let mut values: [u64; N] = core::array::from_fn(|index| self.next + index as u64);
+        self.aes.encrypt_with_backend(Permutation {
+            bits: self.bits,
+            values: &mut values,
+        });
+        self.next += N as u64;
+        for (nonce, value) in nonces.iter_mut().zip(values) {
+            let nonce = &mut nonce[..size];
+            match self.ticks {
+                Some(ticks) => self.write_timed(nonce, ticks, value, random),
+                None => write_untimed(nonce, value, random),
+            }
+        }
+        Some(start)
+    }
+
+    /// Writes a nonce of `ticks` with the permuted count `value`.
+    #[inline(always)]
+    fn write_timed(
+        &self,
+        nonce: &mut [u8],
+        ticks: Ticks,
+        value: u64,
+        random: &mut impl RandomSource,
+    ) {
         let head_bits = (8 * nonce.len() as u32).min(1 + ticks.bits + 63);
         let count_bits = head_bits - 1 - ticks.bits;
         debug_assert!(self.bits <= count_bits, "the count overlaps the tick");
@@ -384,26 +499,37 @@ impl NonceSequence {
 
     /// An unbalanced Feistel network over `bits` bits, each round XORing one part with an AES-derived function of the other, which makes it a bijection.
     fn permute(&self, value: u64) -> u64 {
-        let mut value = value;
+        let mut values = [value];
         self.aes.encrypt_with_backend(Permutation {
             bits: self.bits,
-            value: &mut value,
+            values: &mut values,
         });
-        value
+        values[0]
     }
 }
 
-/// The permutation's rounds, run with an AES implementation's prepared keys.
-struct Permutation<'a> {
-    bits: u32,
-    value: &'a mut u64,
+/// Writes a nonce without a tick, with the permuted count `value` in its last eight bytes, or all if fewer, and random bytes before them.
+#[inline(always)]
+fn write_untimed(nonce: &mut [u8], value: u64, random: &mut impl RandomSource) {
+    let counted = nonce.len().min(8);
+    let (prefix, counter) = nonce.split_at_mut(nonce.len() - counted);
+    random.fill(prefix);
+    counter.copy_from_slice(&value.to_be_bytes()[8 - counted..]);
+    // The most significant bit is a router's; a count of fewer than eight bytes already leaves it clear.
+    nonce[0] &= 0x7f;
 }
 
-impl BlockSizeUser for Permutation<'_> {
+/// The permutation's rounds over `N` values, run with an AES implementation's prepared keys; each round runs over every value before the next, so that their AES work overlaps.
+struct Permutation<'a, const N: usize> {
+    bits: u32,
+    values: &'a mut [u64; N],
+}
+
+impl<const N: usize> BlockSizeUser for Permutation<'_, N> {
     type BlockSize = U16;
 }
 
-impl BlockCipherEncClosure for Permutation<'_> {
+impl<const N: usize> BlockCipherEncClosure for Permutation<'_, N> {
     #[inline(always)]
     fn call<B: BlockCipherEncBackend<BlockSize = U16>>(self, backend: &B) {
         let round = |round: u8, input: u64| {
@@ -415,16 +541,21 @@ impl BlockCipherEncClosure for Permutation<'_> {
         let right_bits = self.bits / 2;
         let left_mask = (1 << (self.bits - right_bits)) - 1;
         let right_mask = (1 << right_bits) - 1;
-        let mut left = *self.value >> right_bits;
-        let mut right = *self.value & right_mask;
+        let mut halves = self
+            .values
+            .map(|value| (value >> right_bits, value & right_mask));
         for number in 0..PERMUTATION_ROUND_COUNT {
-            if number % 2 == 0 {
-                left ^= round(number, right) & left_mask;
-            } else {
-                right ^= round(number, left) & right_mask;
+            for (left, right) in &mut halves {
+                if number % 2 == 0 {
+                    *left ^= round(number, *right) & left_mask;
+                } else {
+                    *right ^= round(number, *left) & right_mask;
+                }
             }
         }
-        *self.value = left << right_bits | right;
+        for (value, (left, right)) in self.values.iter_mut().zip(halves) {
+            *value = left << right_bits | right;
+        }
     }
 }
 

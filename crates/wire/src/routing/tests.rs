@@ -2,7 +2,7 @@
 // Copyright, 2026, by Samuel Williams.
 
 use super::{
-    Codepoint, ConnectionIdCodec, ConnectionIdCodecs, RoutingConfiguration,
+    Codepoint, ConnectionIdCodec, ConnectionIdCodecs, PLAINTEXT_SIZE_LIMIT, RoutingConfiguration,
     RoutingConfigurationError, ServerIdProtection, is_unroutable,
 };
 use crate::{Header, ServerId};
@@ -81,6 +81,53 @@ fn check_vector(
     expected: &str,
 ) {
     check_vector_with(true, codepoint, protection, server_id, nonce, expected);
+}
+
+/// Encoding identifiers in a batch writes what encoding each alone does, with zeros for the server's bytes: in clear text, with one AES block, with three or four passes, odd and even plaintexts, and a self-described size.
+#[test]
+fn a_batch_encodes_as_one_at_a_time() {
+    let encrypted = ServerIdProtection::Encrypted(key("fdf726a9893ec05c0632d3956680baf0"));
+    let cases = [
+        (1, 4, 0, false, ServerIdProtection::ClearText),
+        (4, 12, 0, false, encrypted),
+        (3, 8, 2, false, encrypted),
+        (3, 5, 0, true, encrypted),
+        (8, 5, 0, false, encrypted),
+        (4, 14, 1, false, encrypted),
+        (1, 18, 0, false, encrypted),
+    ];
+    for (server_id_size, nonce_size, server_use_size, self_described_size, protection) in cases {
+        let codec = ConnectionIdCodec::new(RoutingConfiguration {
+            codepoint: Codepoint::new(2).unwrap(),
+            server_id_size,
+            nonce_size,
+            server_use_size,
+            self_described_size,
+            protection,
+        })
+        .unwrap();
+        let server_id = ServerId::new(&[0x5a, 1, 2, 3, 4, 5, 6, 7][..server_id_size]).unwrap();
+        let nonces: [[u8; PLAINTEXT_SIZE_LIMIT]; 3] =
+            core::array::from_fn(|index| core::array::from_fn(|at| (31 * index + 7 * at) as u8));
+        let random_bits = [0x0b, 0x15, 0xff];
+        let batch = codec.encode_batch(&server_id, &nonces, &random_bits);
+        for index in 0..3 {
+            let alone = codec
+                .encode(
+                    &server_id,
+                    &nonces[index][..nonce_size],
+                    random_bits[index],
+                    &[0; 2][..server_use_size],
+                )
+                .unwrap();
+            assert_eq!(
+                &batch[index][..alone.len()],
+                &*alone,
+                "{server_id_size} + {nonce_size}"
+            );
+            assert!(batch[index][alone.len()..].iter().all(|&byte| byte == 0));
+        }
+    }
 }
 
 #[test]
