@@ -1,7 +1,7 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! Times a receiver recording packets in one packet number space through [`base_quic::ack`]: checking each for a duplicate and recording it, and writing an ACK frame after every second packet, as a receiver acknowledging at the rate RFC 9000 §13.2.2 suggests does; for packets in order, with one pair in 32 swapped, and with every other packet missing, which keeps every range in use, so that each packet forgets the lowest. Writing an ACK frame of one range and of every range is timed alone, and against [`AckFrame::encode`] called directly with the same ranges, so that the difference is what the module adds.
+//! Times a receiver recording packets in one packet number space through [`base_quic::ack`]: checking each for a duplicate and recording it, and writing and sending an ACK frame after every second packet, as a receiver acknowledging at the rate RFC 9000 §13.2.2 suggests does; for packets in order, with one pair in 32 swapped, and with every other packet missing, which keeps every range in use, so that each packet forgets the lowest. Writing an ACK frame of one range and of every range is timed alone, and against [`AckFrame::encode`] called directly with the same ranges, so that the difference is what the module adds.
 //!
 //! Run with `cargo bench -p base-quic --bench ack -- <case> <iterations>` to measure one case, for example under `perf stat -e instructions`; with no arguments every case runs and reports nanoseconds per operation.
 
@@ -21,7 +21,7 @@ fn time(iterations: u64, mut operation: impl FnMut(u64)) -> f64 {
     start.elapsed().as_nanos() as f64 / iterations as f64
 }
 
-/// Receives the packet numbered `value` at a time that follows the iteration, writing an ACK frame after every second.
+/// Receives the packet numbered `value` at a time that follows the iteration, writing and sending an ACK frame after every second.
 #[inline(always)]
 fn receive(packets: &mut ReceivedPackets, output: &mut [u8], iteration: u64, value: u64) {
     let number = PacketNumber::new(value).unwrap();
@@ -30,7 +30,8 @@ fn receive(packets: &mut ReceivedPackets, output: &mut [u8], iteration: u64, val
         packets.insert(number, true, time);
     }
     if iteration % 2 == 1 {
-        black_box(packets.encode_ack(output, time, 3).unwrap());
+        let encoding = packets.encode_ack(output, time, 3).unwrap();
+        packets.on_ack_sent(black_box(encoding).range_count);
     }
 }
 

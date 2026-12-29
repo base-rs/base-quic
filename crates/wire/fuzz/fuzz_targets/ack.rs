@@ -1,7 +1,11 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! Records arbitrary packet numbers in a `ReceivedPackets` and writes ACK frames between them, against a set of every packet number recorded. A packet recorded is always a duplicate; one not recorded is a duplicate only below the lowest range an ACK lists, stays one, and never is while the set has needed no more ranges than are kept. Each ACK frame reads back, and lists the set's highest ranges, exactly while none was forgotten, with the delay since the largest arrived. An acknowledgment is due exactly while an ack-eliciting packet waits, by the delay after the first, and at once after the second.
+//! Records arbitrary packet numbers in a `ReceivedPackets`, and writes ACK frames between them into room of arbitrary sizes, sending some, against a set of every packet number recorded:
+//!
+//! - A packet recorded is always a duplicate. One not recorded is a duplicate only once the set has needed more ranges than are kept, stays one, and is below every range a later ACK lists.
+//! - Each ACK frame reads back and lists the set's highest ranges, exactly while none was forgotten, with the delay since the largest arrived.
+//! - An acknowledgment is due exactly while an ack-eliciting packet waits, from the earliest: at once after a reordered packet, a gap above the largest ack-eliciting packet, or a second ack-eliciting packet, and otherwise after the delay; at once whenever these rules say so after a range was forgotten. Sending a frame that lists every packet waiting leaves none waiting, and one that leaves out a packet waiting leaves it waiting while none was forgotten.
 
 #![no_main]
 
@@ -15,9 +19,9 @@ use std::time::Duration;
 
 const DELAY: Duration = Duration::from_millis(25);
 
-/// Room enough for an ACK frame's first range, whose values stay below 2^14 and delay below 2^30: and for all of them, each range taking at most four bytes after it.
-const FIRST_RANGE_ROOM: usize = 16;
-const FULL_ROOM: usize = FIRST_RANGE_ROOM + 4 * RANGE_COUNT_LIMIT;
+/// The size of an ACK frame's first range, whose values stay below 2^14 and delay below 2^30: and of the frame with all of them, each range taking at most four bytes after it.
+const FIRST_RANGE_SIZE: usize = 16;
+const FULL_SIZE: usize = FIRST_RANGE_SIZE + 4 * RANGE_COUNT_LIMIT;
 
 /// The set's ranges, the highest first.
 fn ranges(set: &BTreeSet<u64>) -> Vec<RangeInclusive<u64>> {
@@ -31,27 +35,45 @@ fn ranges(set: &BTreeSet<u64>) -> Vec<RangeInclusive<u64>> {
     ranges
 }
 
+/// What the model expects to be waiting for an acknowledgment.
+#[derive(Default)]
+struct Waiting {
+    /// The packets recorded since an ACK frame acknowledged them all.
+    packets: BTreeSet<u64>,
+    /// When the earliest ack-eliciting one was received, how many there are, and whether one calls for an acknowledgment at once.
+    since: Option<Duration>,
+    count: u32,
+    immediate: bool,
+}
+
 fuzz_target!(|input: &[u8]| {
-    let mut packets = ReceivedPackets::new();
+    let mut received = ReceivedPackets::new();
     let mut set = BTreeSet::new();
-    // Whether the set has needed more ranges than are kept, and the lowest packet number not recorded that counted as a duplicate.
+    // Whether the set has needed more ranges than are kept, and the highest packet number not recorded that counted as a duplicate.
     let mut exceeded = false;
     let mut duplicate_floor: Option<u64> = None;
     let mut time = Duration::from_secs(1);
     let mut largest_time = None;
-    let mut waiting: Option<(Duration, u32)> = None;
+    let mut largest_ack_eliciting: Option<u64> = None;
+    let mut waiting = Waiting::default();
     for operation in input.as_chunks::<4>().0 {
-        time += Duration::from_micros(u64::from(operation[3]) * 97);
-        let base = u64::from(operation[0] & 0x3f);
-        let value = base << 8 | u64::from(operation[1]);
+        // Times mostly advance, but a packet held for its keys may be recorded with an earlier one.
+        let step = Duration::from_micros(u64::from(operation[3] & 0x7f) * 97);
+        let at = if operation[3] & 0x80 != 0 {
+            time.saturating_sub(step)
+        } else {
+            time += step;
+            time
+        };
+        let value = u64::from(operation[0] & 0x3f) << 8 | u64::from(operation[1]);
         let number = PacketNumber::new(value).unwrap();
         if operation[0] & 0x80 != 0 {
-            // Write an ACK frame into room of the operation's size.
-            let mut output = vec![0; usize::from(operation[2]) * 8];
-            let encoding = packets.encode_ack(&mut output, time, operation[0] & 7);
-            let Some(encoding) = encoding else {
+            // Write an ACK frame into room of the operation's size, and send it if the operation says so.
+            let mut output = vec![0; usize::from(operation[2] >> 1) * 8];
+            let exponent = operation[0] & 7;
+            let Some(encoding) = received.encode_ack(&mut output, time, exponent) else {
                 // Nothing received, or not even the first range fits.
-                assert!(set.is_empty() || output.len() < FIRST_RANGE_ROOM);
+                assert!(set.is_empty() || output.len() < FIRST_RANGE_SIZE);
                 continue;
             };
             let (Frame::Ack(frame), size) = Frame::parse(&output[..encoding.size]).unwrap() else {
@@ -60,7 +82,7 @@ fuzz_target!(|input: &[u8]| {
             assert_eq!(size, encoding.size);
             assert_eq!(frame.largest(), *set.last().unwrap());
             let delay = time.saturating_sub(largest_time.unwrap()).as_micros() as u64;
-            assert_eq!(frame.delay(), delay >> (operation[0] & 7));
+            assert_eq!(frame.delay(), delay >> exponent);
             let listed: Vec<_> = frame.ranges().collect();
             assert!(listed.len() <= RANGE_COUNT_LIMIT);
             assert_eq!(listed.len(), encoding.range_count);
@@ -71,22 +93,38 @@ fuzz_target!(|input: &[u8]| {
             assert_eq!(listed[lowest].end(), expected[lowest].end());
             assert!(listed[lowest].start() >= expected[lowest].start());
             assert!(exceeded || listed[lowest] == expected[lowest]);
-            if output.len() >= FULL_ROOM {
+            if output.len() >= FULL_SIZE {
                 if !exceeded {
                     assert_eq!(listed, expected);
                 }
                 // Every packet number not recorded that counted as a duplicate is below every range kept.
-                let lowest = *listed.last().unwrap().start();
-                assert!(duplicate_floor.is_none_or(|floor| floor < lowest));
+                assert!(duplicate_floor.is_none_or(|floor| floor < *listed[lowest].start()));
             }
-            assert!(!packets.has_unacknowledged());
-            assert_eq!(packets.ack_deadline(DELAY), None);
-            waiting = None;
+            // Writing alone changes nothing.
+            assert_eq!(received.has_unacknowledged(), !waiting.packets.is_empty());
+            if operation[2] & 1 == 0 {
+                continue;
+            }
+            received.on_ack_sent(encoding.range_count);
+            let all_listed = waiting
+                .packets
+                .iter()
+                .all(|value| listed.iter().any(|range| range.contains(value)));
+            if all_listed {
+                assert!(!received.has_unacknowledged());
+                assert_eq!(received.ack_deadline(DELAY), None);
+            } else if !exceeded {
+                assert!(received.has_unacknowledged());
+            }
+            if !received.has_unacknowledged() {
+                waiting = Waiting::default();
+            }
             continue;
         }
-        let duplicate = packets.is_duplicate(number);
+        let duplicate = received.is_duplicate(number);
         if set.contains(&value) {
             assert!(duplicate, "{value} was recorded");
+            continue;
         } else if duplicate {
             assert!(
                 exceeded,
@@ -94,30 +132,40 @@ fuzz_target!(|input: &[u8]| {
             );
             duplicate_floor = Some(duplicate_floor.map_or(value, |floor| floor.max(value)));
             continue;
-        } else {
-            assert!(
-                duplicate_floor.is_none_or(|floor| value > floor),
-                "{value} came back"
-            );
         }
+        assert!(
+            duplicate_floor.is_none_or(|floor| value > floor),
+            "{value} came back"
+        );
         let ack_eliciting = operation[2] & 1 != 0;
-        packets.insert(number, ack_eliciting, time);
-        if set.insert(value) && set.last() == Some(&value) {
-            largest_time = Some(time);
+        received.insert(number, ack_eliciting, at);
+        set.insert(value);
+        if set.last() == Some(&value) {
+            largest_time = Some(at);
         }
         exceeded |= ranges(&set).len() > RANGE_COUNT_LIMIT;
-        assert_eq!(packets.largest(), PacketNumber::new(*set.last().unwrap()));
-        assert!(packets.has_unacknowledged());
+        assert_eq!(received.largest(), PacketNumber::new(*set.last().unwrap()));
+        assert!(received.has_unacknowledged());
+        waiting.packets.insert(value);
         if ack_eliciting {
-            let (first, count) = waiting.get_or_insert((time, 0));
-            *count += 1;
-            let deadline = packets.ack_deadline(DELAY).unwrap();
-            assert!(deadline == *first || deadline == *first + DELAY);
-            if *count >= 2 {
-                assert_eq!(deadline, *first);
-            }
-        } else {
-            assert_eq!(packets.ack_deadline(DELAY).is_some(), waiting.is_some());
+            // Reordered, or after a gap above the largest ack-eliciting packet, counting the first as following −1; packets not ack-eliciting fill gaps.
+            let reordered = match largest_ack_eliciting {
+                Some(largest) if value < largest => true,
+                Some(largest) => (largest + 1..value).any(|missing| !set.contains(&missing)),
+                None => (0..value).any(|missing| !set.contains(&missing)),
+            };
+            largest_ack_eliciting = Some(largest_ack_eliciting.map_or(value, |l| l.max(value)));
+            waiting.count += 1;
+            waiting.immediate |= reordered || waiting.count >= 2;
+            waiting.since = Some(waiting.since.map_or(at, |since| since.min(at)));
+        }
+        let deadline = received.ack_deadline(DELAY);
+        match waiting.since {
+            Some(since) if waiting.immediate => assert_eq!(deadline, Some(since)),
+            Some(since) if !exceeded => assert_eq!(deadline, Some(since + DELAY)),
+            // Once a range was forgotten, a packet may count as after a gap that the set fills.
+            Some(since) => assert!(deadline == Some(since) || deadline == Some(since + DELAY)),
+            None => assert_eq!(deadline, None),
         }
     }
 });

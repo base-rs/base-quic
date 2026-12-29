@@ -23,10 +23,11 @@ fn received(values: impl IntoIterator<Item = u64>) -> ReceivedPackets {
     packets
 }
 
-/// The ranges an ACK frame written now carries, the largest first, and its delay.
+/// The ranges an ACK frame written and sent now carries, the largest first, and its delay.
 fn ack(packets: &mut ReceivedPackets, time: Duration) -> (Vec<RangeInclusive<u64>>, u64) {
     let mut output = [0; 1200];
     let encoding = packets.encode_ack(&mut output, time, 3).unwrap();
+    packets.on_ack_sent(encoding.range_count);
     let (Frame::Ack(frame), size) = Frame::parse(&output[..encoding.size]).unwrap() else {
         panic!("an ACK frame");
     };
@@ -149,7 +150,7 @@ fn an_acknowledgment_waits_for_the_delay_after_one_ack_eliciting_packet() {
     assert!(packets.has_unacknowledged());
     packets.insert(number(8), true, TIME + DELAY);
     assert_eq!(packets.ack_deadline(DELAY), Some(TIME + 2 * DELAY));
-    // `max_ack_delay` from a peer's parameters may be as large as 2^14 milliseconds, and the sum saturates.
+    // A delay too large for any transport parameter saturates the sum.
     assert_eq!(packets.ack_deadline(Duration::MAX), Some(Duration::MAX));
 }
 
@@ -177,6 +178,36 @@ fn an_acknowledgment_is_due_at_once_after_a_gap_or_reordering() {
     assert_eq!(packets.ack_deadline(DELAY), Some(TIME));
     ack(&mut packets, TIME);
     packets.insert(number(4), true, TIME);
+    assert_eq!(packets.ack_deadline(DELAY), Some(TIME));
+    // In order after packets that are not ack-eliciting, which followed a gap: from 0, and from an ack-eliciting packet.
+    let mut packets = ReceivedPackets::new();
+    packets.insert(number(1), false, TIME);
+    packets.insert(number(2), true, TIME);
+    assert_eq!(packets.ack_deadline(DELAY), Some(TIME));
+    let mut packets = received([0]);
+    ack(&mut packets, TIME);
+    packets.insert(number(2), false, TIME);
+    packets.insert(number(3), true, TIME);
+    assert_eq!(packets.ack_deadline(DELAY), Some(TIME));
+    // In order after packets that are not ack-eliciting with none missing.
+    let mut packets = received([0]);
+    ack(&mut packets, TIME);
+    packets.insert(number(1), false, TIME);
+    packets.insert(number(2), true, TIME);
+    assert_eq!(packets.ack_deadline(DELAY), Some(TIME + DELAY));
+    // Joining the range that starts at the largest ack-eliciting packet: none missing.
+    let mut packets = received([5]);
+    ack(&mut packets, TIME);
+    packets.insert(number(7), false, TIME);
+    packets.insert(number(6), true, TIME);
+    assert_eq!(packets.ack_deadline(DELAY), Some(TIME + DELAY));
+    // A packet after a gap raises the largest ack-eliciting packet, which one below it then follows.
+    let mut packets = received([0]);
+    packets.insert(number(1), false, TIME);
+    ack(&mut packets, TIME);
+    packets.insert(number(5), true, TIME);
+    ack(&mut packets, TIME);
+    packets.insert(number(2), true, TIME);
     assert_eq!(packets.ack_deadline(DELAY), Some(TIME));
     // Below the floor, as late as can be.
     let limit = RANGE_COUNT_LIMIT as u64;
@@ -224,17 +255,99 @@ fn the_delay_is_since_the_largest_was_received_scaled_by_the_exponent() {
 }
 
 #[test]
-fn an_ack_that_does_not_fit_changes_nothing() {
-    let mut packets = received([0, 2]);
+fn an_ack_written_but_not_sent_leaves_the_acknowledgment_due() {
+    let packets = received([0, 2]);
     let mut output = [0; 4];
     assert_eq!(packets.encode_ack(&mut output, TIME, 3), None);
+    let mut output = [0; 64];
+    assert!(packets.encode_ack(&mut output, TIME, 3).is_some());
     assert!(packets.has_unacknowledged());
     assert_eq!(packets.ack_deadline(DELAY), Some(TIME));
-    // Room for the first range alone: the older one is left out.
+}
+
+#[test]
+fn an_ack_that_leaves_out_a_range_waiting_leaves_the_acknowledgment_due() {
+    let mut packets = received([0, 1, 2, 5, 6, 7]);
+    ack(&mut packets, TIME);
+    // Room for the first range alone, which leaves out 3: still due.
+    packets.insert(number(3), true, TIME);
     let mut output = [0; 6];
     let encoding = packets.encode_ack(&mut output, TIME, 3).unwrap();
     assert_eq!(encoding.range_count, 1);
+    packets.on_ack_sent(encoding.range_count);
+    assert!(packets.has_unacknowledged());
+    assert_eq!(packets.ack_deadline(DELAY), Some(TIME));
+    // The first range alone, when it holds every packet waiting: acknowledged.
+    ack(&mut packets, TIME);
+    packets.insert(number(8), true, TIME);
+    let encoding = packets.encode_ack(&mut output, TIME, 3).unwrap();
+    assert_eq!(encoding.range_count, 1);
+    packets.on_ack_sent(encoding.range_count);
     assert!(!packets.has_unacknowledged());
+    assert_eq!(packets.ack_deadline(DELAY), None);
+    // Exactly reaching the lowest packet waiting, which starts a range.
+    packets.insert(number(11), true, TIME);
+    let encoding = packets.encode_ack(&mut output, TIME, 3).unwrap();
+    assert_eq!(encoding.range_count, 1);
+    packets.on_ack_sent(encoding.range_count);
+    assert!(!packets.has_unacknowledged());
+    // A lower packet recorded after a higher one is still waiting when the frame lists only the higher.
+    ack(&mut packets, TIME);
+    packets.insert(number(14), true, TIME);
+    packets.insert(number(4), true, TIME);
+    let encoding = packets.encode_ack(&mut output, TIME, 3).unwrap();
+    assert_eq!(encoding.range_count, 1);
+    packets.on_ack_sent(encoding.range_count);
+    assert!(packets.has_unacknowledged());
+    // A frame of no ranges acknowledges nothing.
+    packets.insert(number(9), true, TIME);
+    packets.on_ack_sent(0);
+    assert!(packets.has_unacknowledged());
+}
+
+#[test]
+fn a_packet_forgotten_at_once_needs_no_acknowledgment() {
+    let limit = RANGE_COUNT_LIMIT as u64;
+    let mut packets = received((0..limit).map(|index| 10 + 2 * index));
+    ack(&mut packets, TIME);
+    packets.insert(number(5), true, TIME);
+    assert_eq!(packets.ack_deadline(DELAY), Some(TIME));
+    // Every range listed: nothing more can be acknowledged.
+    let (ranges, _) = ack(&mut packets, TIME);
+    assert_eq!(ranges.len(), RANGE_COUNT_LIMIT);
+    assert!(!packets.has_unacknowledged());
+    assert_eq!(packets.ack_deadline(DELAY), None);
+}
+
+#[test]
+fn packet_numbers_up_to_the_largest_are_recorded() {
+    let max = PacketNumber::MAX.value();
+    // Alone, then in order up to it.
+    let mut packets = received([max]);
+    assert!(packets.is_duplicate(PacketNumber::MAX));
+    assert_eq!(ack(&mut packets, TIME).0, vec![max..=max]);
+    let mut packets = received([max - 2, max - 1, max]);
+    assert_eq!(ack(&mut packets, TIME).0, vec![max - 2..=max]);
+    // Filling a gap below it.
+    let mut packets = received([max - 2, max]);
+    packets.insert(number(max - 1), true, TIME);
+    assert_eq!(ack(&mut packets, TIME).0, vec![max - 2..=max]);
+}
+
+#[test]
+fn the_earliest_packet_waiting_sets_the_deadline() {
+    // A packet held for its keys, recorded after a later one.
+    let mut held = ReceivedPackets::new();
+    held.insert(number(3), true, TIME + DELAY);
+    held.insert(number(2), true, TIME);
+    assert_eq!(held.ack_deadline(DELAY), Some(TIME));
+}
+
+#[test]
+fn debug_shows_the_ranges_in_use() {
+    let packets = received([1, 2, 5]);
+    let debug = format!("{packets:?}");
+    assert!(debug.starts_with("ReceivedPackets { ranges: [Range { start: 1, end: 2 }, Range { start: 5, end: 5 }], floor: 0,"), "{debug}");
 }
 
 #[test]
