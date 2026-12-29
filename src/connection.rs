@@ -990,8 +990,8 @@ impl<S: QuicSession> Connection<S> {
             let space = &mut self.spaces[index(built.level)];
             space.next += 1;
             if let Some(encoding) = built.ack {
-                // An ACK frame alone in a whole datagram is as large as any at this level can be.
-                if built.ack_eliciting || built.start > 0 || limit < DATAGRAM_SIZE {
+                // An ACK frame, the first in its packet, that starts a whole datagram is as large as any at this level can be.
+                if built.start > 0 || limit < DATAGRAM_SIZE {
                     space.received.on_ack_sent(encoding);
                 } else {
                     space.received.clear_due();

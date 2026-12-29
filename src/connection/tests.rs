@@ -1257,13 +1257,12 @@ fn a_client_frees_its_initial_handshake_data_with_its_first_handshake_packet() {
 fn a_ping_waits_for_a_1rtt_packet() {
     let (connector, acceptor) = providers();
     let defaults = TransportParameters::default();
-    let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
+    let mut client = connect(&connector, &defaults);
     client.ping();
-    for mut datagram in flush(&mut server, TIME) {
-        client.receive(&mut datagram, TIME);
-    }
-    // Its Initial and Handshake packets leave it waiting; the first 1-RTT packet carries it.
-    assert!(!client.crypto.has_keys(Level::OneRtt) || client.ping_pending);
+    // Its Initial packets leave it waiting; the first 1-RTT packet carries it.
+    let mut first = flush(&mut client, TIME);
+    assert!(client.ping_pending);
+    let mut server = accept(&acceptor, &mut first, None);
     exchange(&mut client, &mut server, TIME);
     assert!(!client.ping_pending);
 }
@@ -1334,4 +1333,37 @@ fn a_reason_too_long_for_a_datagram_is_cut_to_fit() {
         "{}",
         close.reason.len()
     );
+}
+
+#[test]
+fn an_ack_with_less_room_than_a_whole_datagram_leaves_what_it_left_out_due() {
+    let (connector, acceptor) = providers();
+    let defaults = TransportParameters::default();
+    // After an Initial packet that takes most of the datagram: a client's Handshake packet.
+    let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
+    for mut datagram in flush(&mut server, TIME) {
+        client.receive(&mut datagram, TIME);
+    }
+    for _ in 0..12 {
+        server.spaces[1].next += 1;
+        client.receive(&mut sealed(&mut server, Level::Handshake, &[0x01], 0), TIME);
+    }
+    // A token that leaves the Handshake packet room for some of its ranges.
+    client.token = vec![0xaa; 1092];
+    let mut output = [0; DATAGRAM_SIZE];
+    client.send(&mut output, TIME).unwrap();
+    let handshake = &client.spaces[1];
+    assert!(handshake.next > 0, "a Handshake packet was sent");
+    assert!(handshake.received.has_unacknowledged());
+    // Under the amplification limit: a server's Initial packet.
+    let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
+    for _ in 0..12 {
+        client.spaces[0].next += 1;
+        server.receive(&mut sealed(&mut client, Level::Initial, &[0x01], 0), TIME);
+    }
+    server.sent_size = 3 * server.received_size - 64;
+    let next = server.spaces[0].next;
+    assert!(server.send(&mut output, TIME).is_some());
+    assert_eq!(server.spaces[0].next, next + 1);
+    assert!(server.spaces[0].received.has_unacknowledged());
 }
