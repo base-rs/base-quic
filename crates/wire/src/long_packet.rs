@@ -258,6 +258,7 @@ impl RetryFields<'_> {
     /// Writes the Retry packet's header at the start of `output`, returning its size, where the Retry Token starts, or `None`, writing nothing, if `output` is too short or a field is invalid: a version other than 1 or 2, an identifier longer than [`ConnectionId::SIZE_LIMIT`], or unused bits beyond the four low ones. The fixed bit is set, since a server sends Retry before it knows whether the client advertised `grease_quic_bit`.
     ///
     /// The token and the [Retry Integrity Tag](RETRY_INTEGRITY_TAG_SIZE) follow it: the token is the server's, and must not be empty, and the tag is computed over the packet ([RFC 9001 §5.8](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.8)).
+    #[inline]
     pub fn encode(&self, output: &mut [u8]) -> Option<usize> {
         let type_bits = match self.version {
             Version::V1 => 0b11,

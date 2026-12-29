@@ -11,6 +11,10 @@ use base_quic::tls::{
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The confidentiality limit of every toy key, which the Retry target lowers so that its keys change; the crypto targets keep the default, no limit at all.
+pub static CONFIDENTIALITY_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// A payload key that XORs the payload with its identifier and tags it with a hash of its identifier, the packet number, the header and the ciphertext.
 pub struct Key(pub u64);
@@ -58,7 +62,7 @@ impl PacketKey for Key {
     }
 
     fn confidentiality_limit(&self) -> u64 {
-        u64::MAX
+        CONFIDENTIALITY_LIMIT.load(Ordering::Relaxed)
     }
 
     fn integrity_limit(&self) -> u64 {

@@ -137,7 +137,7 @@ fn a_client_and_server_complete_a_handshake_through_a_retry() {
 
     // The client verifies it, and sends its ClientHello again to the new identifier, with the token, under Initial keys for that identifier, continuing its packet numbers.
     let retry = long_packet(&retry);
-    assert!(verify(&connector, &ORIGINAL, &retry).unwrap());
+    assert!(verify(&connector, Version::V1, &ORIGINAL, &retry).unwrap());
     let destination = retry.header().source().to_vec();
     assert_eq!(destination, SOURCE);
     let token = retry.token().to_vec();
