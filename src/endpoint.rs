@@ -418,7 +418,7 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
     fn decodes(&self, destination: &[u8]) -> bool {
         let codec = self.generator.codec();
         let configuration = codec.configuration();
-        Codepoint::of(destination[0]) == Some(configuration.codepoint)
+        destination.first().and_then(|&octet| Codepoint::of(octet)) == Some(configuration.codepoint)
             && match configuration.protection {
                 ServerIdProtection::ClearText => true,
                 ServerIdProtection::Encrypted(_) => destination.len() > codec.plaintext_size(),
