@@ -96,7 +96,7 @@ pub use header::{
 };
 pub use long_packet::{
     LongHeaderFields, LongHeaderLayout, LongPacket, LongPacketError, RETRY_INTEGRITY_TAG_SIZE,
-    ShortHeaderFields,
+    RetryFields, ShortHeaderFields,
 };
 pub use packet_number::{PacketNumber, PacketNumberError};
 pub use random::RandomSource;

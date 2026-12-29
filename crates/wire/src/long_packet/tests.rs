@@ -2,7 +2,8 @@
 // Copyright, 2026, by Samuel Williams.
 
 use super::{
-    LongHeaderFields, LongPacket, LongPacketError, RETRY_INTEGRITY_TAG_SIZE, ShortHeaderFields,
+    LongHeaderFields, LongPacket, LongPacketError, RETRY_INTEGRITY_TAG_SIZE, RetryFields,
+    ShortHeaderFields,
 };
 use crate::{ConnectionId, Header, LongPacketType, Version};
 use std::{format, vec, vec::Vec};
@@ -419,4 +420,96 @@ fn writes_short_headers() {
         .encode(&mut output),
         None
     );
+}
+
+/// The headers of RFC 9001 and RFC 9369's Appendix A.4 Retry packets, which set the unused bits.
+#[test]
+fn writes_the_retry_vectors_headers() {
+    for (version, packet) in [
+        (
+            Version::V1,
+            "ff000000010008f067a5502a4262b5746f6b656e04a265ba2eff4d829058fb3f0f2496ba",
+        ),
+        (
+            Version::V2,
+            "cf6b3343cf0008f067a5502a4262b5746f6b656ec8646ce8bfe33952d955543665dcc7b6",
+        ),
+    ] {
+        let packet = hex(packet);
+        let source = hex("f067a5502a4262b5");
+        let fields = RetryFields {
+            version,
+            destination: b"",
+            source: &source,
+            unused_bits: 0x0f,
+        };
+        let mut output = [0xaa; 64];
+        assert_eq!(fields.encode(&mut output), Some(15));
+        assert_eq!(output[..15], packet[..15]);
+        assert_eq!(fields.encode(&mut output[..14]), None, "too short");
+        assert_eq!(output[15], 0xaa);
+    }
+}
+
+#[test]
+fn written_retry_headers_read_back() {
+    let destination = [3; ConnectionId::SIZE_LIMIT];
+    for version in [Version::V1, Version::V2] {
+        for (destination, source, unused_bits) in [
+            (&destination[..], &[4; 8][..], 0),
+            (b"", &[5; 20][..], 0x05),
+        ] {
+            let fields = RetryFields {
+                version,
+                destination,
+                source,
+                unused_bits,
+            };
+            let mut packet = [0; 128];
+            let size = fields.encode(&mut packet).unwrap();
+            packet[size..size + 3].copy_from_slice(b"tok");
+            let end = size + 3 + RETRY_INTEGRITY_TAG_SIZE;
+            let retry = parse(&packet[..end]).unwrap();
+            assert_eq!(retry.packet_type(), LongPacketType::Retry);
+            assert_eq!(retry.version(), version);
+            assert!(retry.has_fixed_bit());
+            assert_eq!(retry.header().first_octet() & 0x0f, unused_bits);
+            assert_eq!(retry.header().destination(), destination);
+            assert_eq!(retry.header().source(), source);
+            assert_eq!(retry.token(), b"tok");
+        }
+    }
+}
+
+#[test]
+fn writing_a_retry_refuses_invalid_fields() {
+    let too_long = [0u8; ConnectionId::SIZE_LIMIT + 1];
+    let base = RetryFields {
+        version: Version::V1,
+        destination: &[1; 8],
+        source: &[2; 8],
+        unused_bits: 0,
+    };
+    let mut output = [0xaa; 64];
+    for fields in [
+        RetryFields {
+            version: Version(0x0a0a_0a0a),
+            ..base
+        },
+        RetryFields {
+            destination: &too_long,
+            ..base
+        },
+        RetryFields {
+            source: &too_long,
+            ..base
+        },
+        RetryFields {
+            unused_bits: 0x10,
+            ..base
+        },
+    ] {
+        assert_eq!(fields.encode(&mut output), None, "{fields:?}");
+    }
+    assert_eq!(output, [0xaa; 64]);
 }

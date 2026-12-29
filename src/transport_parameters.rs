@@ -3,7 +3,7 @@
 
 //! Transport parameters, which each endpoint sends in its TLS handshake ([RFC 9000 §18](https://www.rfc-editor.org/rfc/rfc9000.html#section-18)), with `max_datagram_frame_size` ([RFC 9221 §3](https://www.rfc-editor.org/rfc/rfc9221.html#section-3)) and `grease_quic_bit` ([RFC 9287 §3](https://www.rfc-editor.org/rfc/rfc9287.html#section-3)).
 //!
-//! Parameters this endpoint does not know, including the reserved ones peers send to exercise that rule, are ignored, as are `version_information` ([RFC 9368](https://www.rfc-editor.org/rfc/rfc9368.html)) until compatible version negotiation is supported. Checking that the connection identifier parameters match the ones the packets used, and that those RFC 9000 §7.3 requires, `initial_source_connection_id` and a server's `original_destination_connection_id`, are present, is the handshake's.
+//! Parameters this endpoint does not know, including the reserved ones peers send to exercise that rule, are ignored, as are `version_information` ([RFC 9368](https://www.rfc-editor.org/rfc/rfc9368.html)) until compatible version negotiation is supported. Once the handshake yields the peer's parameters, [`check_client_connection_ids`](TransportParameters::check_client_connection_ids) and [`check_server_connection_ids`](TransportParameters::check_server_connection_ids) check that the connection identifiers they carry are those its packets used ([RFC 9000 §7.3](https://www.rfc-editor.org/rfc/rfc9000.html#section-7.3)).
 
 use crate::{TransportErrorCode, frame::RESET_TOKEN_SIZE};
 use base_quic_wire::{ConnectionId, VarInt};
@@ -357,6 +357,55 @@ impl TransportParameters {
             writer.bytes(GREASE_QUIC_BIT, &[])?;
         }
         Some(writer.at)
+    }
+
+    /// Checks a client's parameters, as a server does once it has them: `initial_source_connection_id` must be `initial_source`, the source identifier of the client's first Initial packet ([RFC 9000 §7.3](https://www.rfc-editor.org/rfc/rfc9000.html#section-7.3)).
+    ///
+    /// # Errors
+    ///
+    /// `TRANSPORT_PARAMETER_ERROR`, to close the connection with, if it is absent or differs.
+    pub fn check_client_connection_ids(
+        &self,
+        initial_source: &[u8],
+    ) -> Result<(), TransportErrorCode> {
+        matches(
+            self.initial_source_connection_id.as_ref(),
+            Some(initial_source),
+        )
+    }
+
+    /// Checks a server's parameters, as a client does once it has them: `initial_source_connection_id` must be `initial_source`, the source identifier of the server's first Initial packet; `original_destination_connection_id` must be `original_destination`, the destination identifier of the client's first Initial packet; and `retry_source_connection_id` must be `retry_source`, the source identifier of the Retry packet the client accepted, and absent if it accepted none ([RFC 9000 §7.3](https://www.rfc-editor.org/rfc/rfc9000.html#section-7.3)).
+    ///
+    /// # Errors
+    ///
+    /// `TRANSPORT_PARAMETER_ERROR`, to close the connection with, if one is absent, differs, or is present without a Retry.
+    pub fn check_server_connection_ids(
+        &self,
+        initial_source: &[u8],
+        original_destination: &[u8],
+        retry_source: Option<&[u8]>,
+    ) -> Result<(), TransportErrorCode> {
+        matches(
+            self.initial_source_connection_id.as_ref(),
+            Some(initial_source),
+        )?;
+        matches(
+            self.original_destination_connection_id.as_ref(),
+            Some(original_destination),
+        )?;
+        matches(self.retry_source_connection_id.as_ref(), retry_source)
+    }
+}
+
+/// Whether a connection identifier parameter is `expected`: both absent, or both present and equal.
+fn matches(
+    parameter: Option<&ConnectionId>,
+    expected: Option<&[u8]>,
+) -> Result<(), TransportErrorCode> {
+    if parameter.map(ConnectionId::as_bytes) == expected {
+        Ok(())
+    } else {
+        Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)
     }
 }
 

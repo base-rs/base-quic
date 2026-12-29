@@ -10,6 +10,7 @@
 //! - [`TransportErrorCode`]: the codes a connection closes with.
 //! - [`protection`]: packet and header protection, in place, with the keys of a [`tls`] provider.
 //! - [`crypto`]: a connection's handshake and keys: its CRYPTO streams, the keys of each encryption level until they are discarded, and 1-RTT key updates.
+//! - [`retry`]: Retry packets, which a server answers a client's first Initial packet with to validate its address, the tokens they carry, and a client's check of them.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -18,6 +19,9 @@ pub mod crypto;
 mod error;
 pub mod frame;
 pub mod protection;
+pub mod retry;
+#[cfg(test)]
+mod support;
 pub mod transport_parameters;
 
 /// QUIC's provider-neutral TLS interface, from base-endpoint: the providers a connection's handshake and keys come from.

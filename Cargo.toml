@@ -35,6 +35,10 @@ harness = false
 name = "protection"
 harness = false
 
+[[bench]]
+name = "retry"
+harness = false
+
 [workspace]
 members = ["crates/wire", "bake"]
 exclude = ["crates/wire/fuzz"]
