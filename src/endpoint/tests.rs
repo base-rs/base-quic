@@ -6,8 +6,8 @@ use crate::connection::{ConnectionError, State};
 use crate::support::{self, faulty::Faulty};
 use crate::tls::{QuicConnect, QuicConnection};
 use crate::wire::{
-    Codepoint, ConnectionIdCodec, ConnectionIdCodecs, IssueError, LongHeader, RoutingConfiguration,
-    ServerId, ServerIdProtection, VersionNegotiation,
+    Codepoint, ConnectionIdCodec, ConnectionIdCodecs, IssueError, LongHeader, Remaining,
+    RoutingConfiguration, ServerId, ServerIdProtection, VersionNegotiation,
 };
 use base_endpoint::tls::{Acceptor, Connector};
 use std::net::Ipv4Addr;
@@ -788,6 +788,39 @@ fn a_retry_brings_a_balanced_client_back() {
     assert_eq!(retry_source(&[2 << 5; 9]), 2);
     assert_eq!(retry_source(&[2 << 5; 8]), 0b111);
     assert_eq!(retry_source(&[3 << 5; 9]), 0b111);
+}
+
+/// Under clear text a load balancer reads the server identifier from the first octets, so it could route any identifier of the configuration's codepoint longer than that, and a Retry to one spends a nonce, as the generator shows.
+#[test]
+fn a_clear_text_identifier_decodes_by_its_server_identifier() {
+    let codec = ConnectionIdCodec::new(RoutingConfiguration {
+        codepoint: Codepoint::new(2).unwrap(),
+        server_id_size: 1,
+        nonce_size: 7,
+        server_use_size: 0,
+        self_described_size: false,
+        protection: ServerIdProtection::ClearText,
+    })
+    .unwrap();
+    let generator = ConnectionIdGenerator::new(
+        codec,
+        ServerId::new(&[1]).unwrap(),
+        SYSTEM,
+        &mut Sequence(4),
+    )
+    .unwrap();
+    let (_, mut host, time) = Host::with_generator(AddressValidation::Always, generator, SYSTEM);
+    let remaining = |host: &Host| match host.endpoint.generator().remaining(SYSTEM) {
+        Remaining::Count(count) => count,
+        other => panic!("a count, not {other:?}"),
+    };
+    let before = remaining(&host);
+    let initial = crafted(LongPacketType::Initial, &[2 << 5; 8], &[], DATAGRAM_SIZE);
+    let Outcome::Answer(retry) = host.receive(&initial, address(), time) else {
+        panic!("a Retry");
+    };
+    assert_eq!(long_header(&retry).source()[0] >> 5, 2);
+    assert_eq!(remaining(&host), before - 1);
 }
 
 #[test]

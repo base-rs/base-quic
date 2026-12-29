@@ -50,6 +50,8 @@ const SYSTEM: Duration = ConnectionIdGenerator::EPOCH
     .unwrap();
 /// The size of the identifiers the endpoint issues, under Base's default configuration.
 const IDENTIFIER_SIZE: usize = 12;
+/// The size of their plaintext, the server identifier and nonce, which a load balancer decodes; the configuration has no server-use bytes.
+const PLAINTEXT_SIZE: usize = 11;
 
 /// Reads the fuzzer's input a field at a time; an input that runs out ends the run.
 struct Input<'a>(&'a [u8]);
@@ -108,13 +110,12 @@ enum Expected {
 const RETRY_FORMAT: u8 = 0x52;
 const TOKEN_SIZES: std::ops::RangeInclusive<usize> = 33..=53;
 
-/// Whether the endpoint takes `token` for one of its Retry tokens, whether or not it is valid.
 /// Whether a load balancer could route `destination` by decoding it under the endpoint's configuration, codepoint 1, so that a Retry to it takes an identifier from the generator.
 fn decodes(destination: &[u8]) -> bool {
-    destination.first().is_some_and(|first| first >> 5 == 1)
-        && destination.len() > IDENTIFIER_SIZE - 1
+    destination.first().is_some_and(|first| first >> 5 == 1) && destination.len() > PLAINTEXT_SIZE
 }
 
+/// Whether the endpoint takes `token` for one of its Retry tokens, whether or not it is valid.
 fn is_marked(token: &[u8]) -> bool {
     token
         .first()

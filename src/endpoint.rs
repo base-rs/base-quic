@@ -20,7 +20,7 @@ use crate::tls::{QuicAccept, QuicSession};
 use crate::transport_parameters::TransportParameters;
 use crate::wire::{
     Codepoint, ConnectionId, ConnectionIdGenerator, Header, LongHeaderFields, LongPacket,
-    LongPacketType, PacketNumber, RandomSource, Version, VersionNegotiation,
+    LongPacketType, PacketNumber, RandomSource, ServerIdProtection, Version, VersionNegotiation,
 };
 use aes::{
     Aes128,
@@ -209,6 +209,11 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
         self.closes.limit = limit;
     }
 
+    /// The generator the endpoint issues identifiers from, for its [`remaining`](ConnectionIdGenerator::remaining) nonces and [`clock_behind`](ConnectionIdGenerator::clock_behind): every accepted connection, and every Retry to an identifier a load balancer could decode, spends a nonce, and anyone can send those.
+    pub fn generator(&self) -> &ConnectionIdGenerator {
+        &self.generator
+    }
+
     /// The count of connections the endpoint routes to.
     pub fn connection_count(&self) -> usize {
         self.connections.len() - self.free.len()
@@ -297,6 +302,7 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
             return Received::Dropped;
         }
         if original_destination.is_none() && self.validation == AddressValidation::Always {
+            // One from the generator equals the client's destination only by a chance no one can aim for, and `retry` then refuses it (§17.2.5.1), so it is dropped.
             let source = if self.decodes(&destination) {
                 let Ok(source) =
                     self.generator
@@ -409,12 +415,16 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
         }
     }
 
-    /// Whether a load balancer could have routed a client's Initial packet to `destination` by decoding it under this endpoint's configuration: it has the configuration's codepoint, and holds its plaintext. A Retry then has an identifier from the generator, which routes the client's next Initial packets here too; otherwise the balancer routes both by their addresses.
+    /// Whether a load balancer could have routed a client's Initial packet to `destination` by decoding it under this endpoint's configuration: it has the configuration's codepoint, and holds its plaintext, or under clear text, its server identifier, which a balancer reads from the first octets ([QUIC-LB §5.5](https://www.ietf.org/archive/id/draft-ietf-quic-load-balancers-22.html#section-5.5)). A Retry then has an identifier from the generator, which routes the client's next Initial packets here too; otherwise the balancer routes both by their addresses.
     #[inline]
     fn decodes(&self, destination: &[u8]) -> bool {
         let codec = self.generator.codec();
-        Codepoint::of(destination[0]) == Some(codec.configuration().codepoint)
-            && destination.len() > codec.plaintext_size()
+        let configuration = codec.configuration();
+        let size = match configuration.protection {
+            ServerIdProtection::ClearText => configuration.server_id_size,
+            ServerIdProtection::Encrypted(_) => codec.plaintext_size(),
+        };
+        Codepoint::of(destination[0]) == Some(configuration.codepoint) && destination.len() > size
     }
 
     #[inline]
