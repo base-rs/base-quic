@@ -677,7 +677,7 @@ fn opening(connector: &Faulty<Connector>, frames: &[u8]) -> Vec<u8> {
     datagram
 }
 
-/// Before the generator's first tick, the endpoint issues no identifier, so it accepts no connection, but still answers with a Retry, whose identifier is not the generator's.
+/// Before the generator's first tick, the endpoint issues no identifier, so it accepts no connection, but still answers with a Retry, whose identifier is not the generator's, unless a load balancer could decode the client's.
 #[test]
 fn drops_what_it_cannot_issue_an_identifier_or_retry_for() {
     let (connector, mut host, time) = Host::new(AddressValidation::Never);
@@ -690,6 +690,13 @@ fn drops_what_it_cannot_issue_an_identifier_or_retry_for() {
     let (connector, mut host, time) = Host::new(AddressValidation::Always);
     let (_, second) = retried(&connector, &mut host, early);
     assert_eq!(host.receive(&second, address(), early), Outcome::Dropped);
+    // Nor a Retry to an identifier a load balancer could decode, which needs one from the generator.
+    let decodable = crafted(LongPacketType::Initial, &[1 << 5; 12], &[], DATAGRAM_SIZE);
+    assert_eq!(host.receive(&decodable, address(), early), Outcome::Dropped);
+    assert!(matches!(
+        host.receive(&decodable, address(), time),
+        Outcome::Answer(_)
+    ));
     assert_eq!(
         host.receive(&second, address(), time),
         Outcome::Accepted(Handle(0))
