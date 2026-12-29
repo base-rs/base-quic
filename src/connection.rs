@@ -943,9 +943,19 @@ impl<S: QuicSession> Connection<S> {
             if !self.crypto.has_keys(level) {
                 continue;
             }
-            if let Some(built) = self.build(level, output, end, limit, closing, time) {
-                end = built.payload_end + TAG_SIZE;
-                packets[index(level)] = Some(built);
+            match self.build(level, output, end, limit, closing, time) {
+                Some(built) => {
+                    end = built.payload_end + TAG_SIZE;
+                    packets[index(level)] = Some(built);
+                }
+                // A level that fits no packet at the start of a whole datagram never will, as with too long a token or no packet numbers left: its acknowledgment stops being due, so that its deadline does not stay passed.
+                None if end == 0
+                    && limit == DATAGRAM_SIZE
+                    && self.is_ack_due(level, closing, time) =>
+                {
+                    self.spaces[index(level)].received.clear_due();
+                }
+                None => {}
             }
         }
         // The last packet carries the padding a datagram with an Initial packet needs, or with a PATH_RESPONSE frame unless the amplification limit forbids it (§8.2.2).
@@ -1021,6 +1031,15 @@ impl<S: QuicSession> Connection<S> {
         Some(end)
     }
 
+    /// Whether an ACK frame is due at `level` by `time`; none is while closing.
+    fn is_ack_due(&self, level: Level, closing: bool, time: Duration) -> bool {
+        !closing
+            && self.spaces[index(level)]
+                .received
+                .ack_deadline(self.max_ack_delay(level))
+                .is_some_and(|deadline| deadline <= time)
+    }
+
     /// Writes into `output` from `start` a packet at `level` with what that level has to send, ending by `limit`, or returns `None`, committing nothing, if it has nothing to send or it does not fit.
     fn build(
         &mut self,
@@ -1032,11 +1051,7 @@ impl<S: QuicSession> Connection<S> {
         time: Duration,
     ) -> Option<Built> {
         let space = &self.spaces[index(level)];
-        let ack_due = !closing
-            && space
-                .received
-                .ack_deadline(self.max_ack_delay(level))
-                .is_some_and(|deadline| deadline <= time);
+        let ack_due = self.is_ack_due(level, closing, time);
         // A server sends ack-eliciting Initial packets only in a datagram it may pad.
         let crypto_pending = !closing
             && space.crypto_sent < space.crypto.len()

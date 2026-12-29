@@ -1351,10 +1351,14 @@ fn an_ack_with_less_room_than_a_whole_datagram_leaves_what_it_left_out_due() {
     // A token that leaves the Handshake packet room for some of its ranges.
     client.token = vec![0xaa; 1092];
     let mut output = [0; DATAGRAM_SIZE];
-    client.send(&mut output, TIME).unwrap();
+    let size = client.send(&mut output, TIME).unwrap();
     let handshake = &client.spaces[1];
     assert!(handshake.next > 0, "a Handshake packet was sent");
     assert!(handshake.received.has_unacknowledged());
+    // It carried an ACK frame, which the server reads.
+    assert_eq!(server.spaces[1].largest_acknowledged, None);
+    server.receive(&mut output[..size], TIME);
+    assert!(server.spaces[1].largest_acknowledged.is_some());
     // Under the amplification limit: a server's Initial packet.
     let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
     for _ in 0..12 {
@@ -1366,4 +1370,48 @@ fn an_ack_with_less_room_than_a_whole_datagram_leaves_what_it_left_out_due() {
     assert!(server.send(&mut output, TIME).is_some());
     assert_eq!(server.spaces[0].next, next + 1);
     assert!(server.spaces[0].received.has_unacknowledged());
+}
+
+#[test]
+fn an_ack_that_no_whole_datagram_fits_stops_being_due() {
+    let (connector, acceptor) = providers();
+    let defaults = TransportParameters::default();
+    let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
+    // A token too long for an Initial packet, and a PING from the server that calls for an acknowledgment at once.
+    client.token = vec![0xaa; 1300];
+    client.receive(&mut sealed(&mut server, Level::Initial, &[0x01], 0), TIME);
+    assert!(client.deadline().is_some_and(|deadline| deadline <= TIME));
+    assert!(flush(&mut client, TIME).is_empty());
+    assert!(client.deadline().is_none_or(|deadline| deadline > TIME));
+    // The same with no packet numbers left.
+    let (mut client, mut server, time) = established();
+    client.spaces[2].next = PacketNumber::MAX.value() + 1;
+    inject(&mut server, &mut client, Level::OneRtt, &[0x01, 0x01], time);
+    let due = time + Duration::from_secs(1);
+    assert!(client.deadline().is_some_and(|deadline| deadline <= due));
+    assert!(flush(&mut client, due).is_empty());
+    assert!(client.deadline().is_none_or(|deadline| deadline > due));
+}
+
+#[test]
+fn a_client_and_a_server_complete_a_handshake_of_version_2() {
+    let (connector, acceptor) = providers();
+    let defaults = TransportParameters::default();
+    let mut client = Connection::connect(
+        &connector,
+        "localhost",
+        Version::V2,
+        &defaults,
+        id(CLIENT_ID),
+        id(ORIGINAL_DESTINATION),
+        TIME,
+    )
+    .unwrap();
+    let mut first = flush(&mut client, TIME);
+    let mut server = accept(&acceptor, &mut first, None);
+    exchange(&mut client, &mut server, TIME);
+    for peer in [&client, &server] {
+        assert!(peer.is_handshake_confirmed());
+        assert_eq!(peer.error(), None);
+    }
 }
