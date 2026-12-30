@@ -13,7 +13,7 @@ include = ["src/**", "design/**", "/Cargo.toml", "/readme.md", "/license.md"]
 
 [dependencies]
 base-quic-wire = { version = "0.0.0", path = "crates/wire", default-features = false }
-# QUIC's provider-neutral TLS interface, `tls::quic`, without a TLS implementation: base-endpoint has no default features.
+# QUIC's provider-neutral TLS interface, `tls::quic`, without a TLS implementation or crypto provider: the workspace turns base-endpoint's default features off.
 base-endpoint.workspace = true
 # Retry packets' identifiers, one block each; expanded keys are wiped when dropped. The version base-quic-wire uses.
 aes = { version = "0.9.4", features = ["zeroize"] }
@@ -63,8 +63,8 @@ exclude = ["crates/wire/fuzz"]
 resolver = "3"
 
 [workspace.dependencies]
-# 0.9.0 is the first release with `tls::quic`.
-base-endpoint = "0.9.0"
+# 0.9.0 is the first release with `tls::quic`. It has no default features; turning them off keeps a later 0.9 release that added one from bringing a provider into base-quic's published dependencies.
+base-endpoint = { version = "0.9.0", default-features = false }
 
 # Tests run optimised at level 1: the statistical tests of identifier generators issue millions of identifiers, about six times faster than unoptimised.
 [profile.test]
