@@ -19,8 +19,8 @@ base-endpoint.workspace = true
 aes = { version = "0.9.4", features = ["zeroize"] }
 
 [dev-dependencies]
-# The default provider, for the RFC test vectors, the handshake tests and benchmarks; `rustls` for its ChaCha20 keys.
-base-endpoint = { workspace = true, features = ["rustls"] }
+# The rustls provider, `tls::rustls`, for the RFC test vectors, the handshake tests and benchmarks, over aws-lc-rs, since base-endpoint's `tls` and `rustls` features choose no crypto library.
+base-endpoint = { workspace = true, features = ["rustls", "aws-lc-rs"] }
 # Certificates for the handshake tests, made as base-endpoint's tests make them, so that no private key is committed or packaged.
 rcgen = { version = "0.14.7", default-features = false, features = ["aws_lc_rs", "pem"] }
 # A connection of another implementation to complete handshakes with, as base-endpoint's tests use, through its sans-I/O endpoint; rustls and bytes for its configuration and datagrams. Name no other crypto provider feature of rustls, since with two in one build its configuration builders panic.
@@ -63,8 +63,8 @@ exclude = ["crates/wire/fuzz"]
 resolver = "3"
 
 [workspace.dependencies]
-# From git until a release of base-endpoint includes `tls::quic`; base-quic cannot be packaged until then, since crates.io's 0.8.0 lacks it.
-base-endpoint = { git = "https://github.com/base-rs/base-endpoint", rev = "6fe64773a7fcaeed484f3d4f33bc614da65c03ef" }
+# 0.9.0 is the first release with `tls::quic`.
+base-endpoint = "0.9.0"
 
 # Tests run optimised at level 1: the statistical tests of identifier generators issue millions of identifiers, about six times faster than unoptimised.
 [profile.test]

@@ -8,8 +8,8 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
-# For `TlsSession`, which the fuzz targets' sessions implement: the revision base-quic's workspace names, so that both are one crate.
-base-endpoint = { git = "https://github.com/base-rs/base-endpoint", rev = "6fe64773a7fcaeed484f3d4f33bc614da65c03ef" }
+# For `TlsSession`, which the fuzz targets' sessions implement: the version base-quic's workspace names, so that both are one crate.
+base-endpoint = "0.9.0"
 base-quic = { path = "../../.." }
 base-quic-wire = { path = ".." }
 libfuzzer-sys = "0.4.13"
