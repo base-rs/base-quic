@@ -32,3 +32,14 @@ fn a_quinn_endpoints_wall_clock_follows_the_simulated_time() {
     assert_eq!(instant - quinn.epoch, Duration::from_secs(3));
     assert_eq!(quinn.system.now(), start + Duration::from_secs(3));
 }
+
+#[test]
+fn a_datagram_is_received_into_a_buffer_of_its_own_once_every_slot_is_held() {
+    let pool = receive_pool();
+    let held: Vec<_> = std::iter::from_fn(|| pool.try_acquire()).collect();
+    assert_eq!(held.len(), RECEIVE_SLOT_COUNT);
+    let buffer = received(&pool, &[1, 2, 3]);
+    assert_eq!(buffer.data(), [1, 2, 3]);
+    drop(held);
+    assert_eq!(received(&pool, &[4]).data(), [4]);
+}

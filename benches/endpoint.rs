@@ -20,6 +20,7 @@ use aes::{
     Aes128,
     cipher::{Array, BlockCipherEncrypt, KeyInit},
 };
+use base_buffer::{OwnedBuffer, SlotPool};
 use base_endpoint::tls::{Acceptor, Configuration, Connector, Identity, Verification};
 use base_quic::connection::{Connection, DATAGRAM_SIZE};
 use base_quic::endpoint::{AddressValidation, Endpoint, Received, Timestamp};
@@ -152,6 +153,14 @@ fn time(iterations: u64, mut operation: impl FnMut(u64)) -> f64 {
     start.elapsed().as_nanos() as f64 / iterations as f64
 }
 
+/// `datagram` received into a slot of `pool`, as a connection takes it: the accepting cases copy theirs into a buffer the same way.
+fn received(pool: &SlotPool, datagram: &[u8]) -> OwnedBuffer {
+    let mut buffer = pool.try_acquire().expect("the case returned its slot");
+    buffer.truncate(datagram.len());
+    buffer.data_mut().copy_from_slice(datagram);
+    buffer
+}
+
 fn main() {
     // `cargo bench` passes `--bench`; `cargo test --all-targets` runs this too, briefly, without it.
     let benchmarking = std::env::args().any(|argument| argument == "--bench");
@@ -265,6 +274,7 @@ fn main() {
     let mut small = small;
     // Accepting starts a TLS session, about a hundred times the work of the other cases, so it runs a hundredth as often.
     let heavy = (iterations / 100).max(1);
+    let pool = SlotPool::new(2, 2048).unwrap();
     let names = [
         "flood",
         "direct-flood",
@@ -444,7 +454,6 @@ fn main() {
                 drop(black_box(connection));
             }),
             "direct-accept" => time(heavy, |_| {
-                buffer.copy_from_slice(&first);
                 let local_id = direct_generator
                     .issue(&[], time_now.system, &mut direct_random)
                     .unwrap();
@@ -459,7 +468,7 @@ fn main() {
                     )
                     .unwrap(),
                 );
-                connection.receive(&mut buffer, TIME);
+                connection.receive(received(&pool, &first), TIME);
                 drop(black_box(connection));
             }),
             "accept-garbage" => time(heavy, |_| {
@@ -468,7 +477,6 @@ fn main() {
                 assert!(matches!(received, Received::Dropped));
             }),
             _ => time(heavy, |_| {
-                buffer.copy_from_slice(&garbage);
                 let local_id = direct_generator
                     .issue(&[], time_now.system, &mut direct_random)
                     .unwrap();
@@ -483,7 +491,7 @@ fn main() {
                     )
                     .unwrap(),
                 );
-                connection.receive(&mut buffer, TIME);
+                connection.receive(received(&pool, &garbage), TIME);
                 drop(black_box(connection));
             }),
         };

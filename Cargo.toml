@@ -15,6 +15,8 @@ include = ["src/**", "design/**", "/Cargo.toml", "/readme.md", "/license.md"]
 base-quic-wire = { version = "0.0.0", path = "crates/wire", default-features = false }
 # QUIC's provider-neutral TLS interface, `tls::quic`, without a TLS implementation or crypto provider: the workspace turns base-endpoint's default features off.
 base-endpoint.workspace = true
+# Received datagrams, whose STREAM frames' data streams keep as windows of them, and the lists the application reads them into: the version base-scheduler 0.10 uses.
+base-buffer = "0.5.3"
 # Retry packets' identifiers, one block each; expanded keys are wiped when dropped. The version base-quic-wire uses.
 aes = { version = "0.9.4", features = ["zeroize"] }
 
@@ -55,6 +57,10 @@ harness = false
 
 [[bench]]
 name = "retry"
+harness = false
+
+[[bench]]
+name = "stream"
 harness = false
 
 [workspace]

@@ -3,8 +3,9 @@
 
 //! Times a connection's steady state per 1-RTT packet, through [`base_quic::connection`]: a client writing a packet with a PING frame, which [`Connection::ping`] asks for; a server reading such packets and writing an ACK-only packet after every second, as RFC 9000 §13.2.2 suggests; and the client reading those ACK-only packets. Each is timed against the same packets written and read directly with [`base_quic::wire`], [`base_quic::frame`], [`base_quic::ack`] and [`base_quic::crypto`], so that the difference is what the connection adds.
 //!
-//! Both complete a handshake with the default provider, which negotiates its first suite, AES-256-GCM: the connections with each other, the direct endpoints by passing their CRYPTO data from one [`Crypto`] to the other. Run with `cargo bench -p base-quic --bench connection -- <case> <iterations>` to measure one case, for example under `perf stat -e instructions`; with no arguments every case runs and reports nanoseconds per packet. Reading cases read packets written before the timing starts.
+//! Both complete a handshake with the default provider, which negotiates its first suite, AES-256-GCM: the connections with each other, the direct endpoints by passing their CRYPTO data from one [`Crypto`] to the other. Run with `cargo bench -p base-quic --bench connection -- <case> <iterations>` to measure one case, for example under `perf stat -e instructions`; with no arguments every case runs and reports nanoseconds per packet. Reading cases read packets written before the timing starts, each copied into a pool's slot first, as the kernel would copy it into a pooled reader's.
 
+use base_buffer::{OwnedBuffer, SlotPool};
 use base_endpoint::tls::{Acceptor, Configuration, Connector, Identity, TrustStore};
 use base_quic::ack::ReceivedPackets;
 use base_quic::connection::{Connection, DATAGRAM_SIZE};
@@ -58,12 +59,12 @@ fn established() -> (Peer, Peer) {
     let mut server =
         Connection::accept(&acceptor, &header, &parameters, id(3), None, TIME).unwrap();
     loop {
-        for datagram in &mut first {
-            server.receive(datagram, TIME);
+        for datagram in &first {
+            server.receive(OwnedBuffer::from(datagram.clone()), TIME);
         }
-        let mut answers = flush(&mut server);
-        for datagram in &mut answers {
-            client.receive(datagram, TIME);
+        let answers = flush(&mut server);
+        for datagram in &answers {
+            client.receive(OwnedBuffer::from(datagram.clone()), TIME);
         }
         first = flush(&mut client);
         if first.is_empty() && answers.is_empty() {
@@ -72,6 +73,14 @@ fn established() -> (Peer, Peer) {
     }
     assert!(client.is_handshake_confirmed() && server.is_handshake_confirmed());
     (client, server)
+}
+
+/// `datagram` received into a slot of `pool`, as the kernel copies it into a pooled reader's slot: every reading case, the connection's and the direct one's, pays for the copy and the slot.
+fn received(pool: &SlotPool, datagram: &[u8]) -> OwnedBuffer {
+    let mut buffer = pool.try_acquire().expect("the case returned its slot");
+    buffer.truncate(datagram.len());
+    buffer.data_mut().copy_from_slice(datagram);
+    buffer
 }
 
 fn flush(peer: &mut Peer) -> Vec<Vec<u8>> {
@@ -261,7 +270,7 @@ fn main() {
         for _ in 0..iterations {
             acknowledged.ping();
             let size = acknowledged.send(&mut output, TIME).unwrap();
-            acknowledging.receive(&mut output[..size], TIME);
+            acknowledging.receive(OwnedBuffer::from(output[..size].to_vec()), TIME);
             while let Some(size) = acknowledging.send(&mut output, TIME) {
                 acks.push(output[..size].to_vec());
             }
@@ -289,6 +298,7 @@ fn main() {
         }
     }
     let (ack_count, direct_ack_count) = (acks.len() as u64, direct_acks.len() as u64);
+    let pool = SlotPool::new(4, 2048).unwrap();
 
     let cases: [Case; 6] = [
         ("send", iterations, &mut |_| {
@@ -299,22 +309,22 @@ fn main() {
             black_box(direct_sender.write(o1, false));
         }),
         ("receive", iterations, &mut |iteration| {
-            reader.receive(&mut pings[iteration as usize], TIME);
+            reader.receive(received(&pool, &pings[iteration as usize]), TIME);
             while let Some(size) = reader.send(o2, TIME) {
                 black_box(size);
             }
         }),
         ("direct-receive", iterations, &mut |iteration| {
-            direct_reader.read(&mut direct_pings[iteration as usize]);
+            direct_reader.read(received(&pool, &direct_pings[iteration as usize]).data_mut());
             if iteration % 2 == 1 {
                 black_box(direct_reader.write(o3, true));
             }
         }),
         ("receive-ack", ack_count, &mut |iteration| {
-            acknowledged.receive(&mut acks[iteration as usize], TIME);
+            acknowledged.receive(received(&pool, &acks[iteration as usize]), TIME);
         }),
         ("direct-receive-ack", direct_ack_count, &mut |iteration| {
-            direct_acknowledged.read(&mut direct_acks[iteration as usize]);
+            direct_acknowledged.read(received(&pool, &direct_acks[iteration as usize]).data_mut());
         }),
     ];
     for (name, count, operation) in cases {

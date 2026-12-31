@@ -26,7 +26,8 @@ pub use link::{Fate, LinkConfiguration};
 pub use network::{Interference, Network, Record};
 pub use node::{
     BaseConnection, CLIENT_ID_SIZE, Client, QUINN_ID_SIZE, QUINN_ORIGINAL_DESTINATION_SIZE, Quinn,
-    QuinnConnection, RETRY_TOKEN_LIFETIME, SYSTEM_START, Server,
+    QuinnConnection, RECEIVE_SLOT_COUNT, RECEIVE_SLOT_SIZE, RETRY_TOKEN_LIFETIME, SYSTEM_START,
+    Server, StreamRecord,
 };
 pub use random::{MILLION, Random};
 pub use simulation::{DATAGRAMS_AT_ONCE_LIMIT, Node, STEPS_AT_ONCE_LIMIT, Simulation, Stalled};

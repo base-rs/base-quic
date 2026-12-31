@@ -1,13 +1,15 @@
 // Released under the MIT License.
 // Copyright, 2026, by Samuel Williams.
 
-//! A server's connection takes what the fuzzer sends it, after the handshake if the first byte asks: raw datagrams, and packets of every level that the harness seals with the keys the server opens, so that their frames reach it, around the passing of time, its own sending, pinging and closing. The server's session is scripted: it moves to Handshake keys and 1-RTT keys on the client's first Initial handshake data, and completes on its first Handshake data. It checks that the server never writes a datagram larger than 1200 bytes, sends nothing once closed, and sends at most three times what it received before any Handshake packet could have validated the client's address.
+//! A server's connection takes what the fuzzer sends it, after the handshake if the first byte asks: raw datagrams, and packets of every level that the harness seals with the keys the server opens, so that their frames reach it, around the passing of time, its own sending, pinging and closing, and the application's reading of its streams. The server's session is scripted: it moves to Handshake keys and 1-RTT keys on the client's first Initial handshake data, and completes on its first Handshake data. It checks that the server never writes a datagram larger than 1200 bytes, sends nothing once closed, and sends at most three times what it received before any Handshake packet could have validated the client's address.
 
 #![no_main]
 
+use base_buffer::{BufferList, OwnedBuffer};
 use base_endpoint::tls::TlsSession;
 use base_quic::connection::{Connection, DATAGRAM_SIZE, State};
 use base_quic::protection;
+use base_quic::stream::{ReadError, StreamId};
 use base_quic::tls::{
     DirectionalKeys, KeyChange, Keys, Level, PacketKeys, QuicAccept, QuicConnect, QuicSession,
     TAG_SIZE,
@@ -244,7 +246,7 @@ fn run(data: &[u8]) -> Option<()> {
         next: [0; 3],
     };
     // The client's first Initial, with handshake data, from which the server starts.
-    let mut first = client.packet(
+    let first = client.packet(
         0,
         &[0x06, 0x00, 0x05, b'h', b'e', b'l', b'l', b'o'],
         0,
@@ -255,38 +257,42 @@ fn run(data: &[u8]) -> Option<()> {
         unreachable!("the harness writes a long header");
     };
     let server_id = ConnectionId::new(&[3; 8])?;
-    let mut server = Connection::accept(
-        &acceptor,
-        &header,
-        &TransportParameters::default(),
-        server_id,
-        retry,
-        Duration::ZERO,
-    )
-    .expect("the harness's Initial is of version 1 or 2, with short identifiers");
+    // Small windows, and a few streams of each kind, so that the fuzzer reaches their limits.
+    let local = TransportParameters {
+        initial_max_data: 8192,
+        initial_max_stream_data_bidi_remote: 2048,
+        initial_max_stream_data_uni: 2048,
+        initial_max_streams_bidi: 4,
+        initial_max_streams_uni: 4,
+        ..TransportParameters::default()
+    };
+    let mut server =
+        Connection::accept(&acceptor, &header, &local, server_id, retry, Duration::ZERO)
+            .expect("the harness's Initial is of version 1 or 2, with short identifiers");
     let mut time = Duration::ZERO;
     let mut received = first.len() as u64;
-    server.receive(&mut first, time);
+    server.receive(OwnedBuffer::from(first), time);
     let mut sent = 0;
     let mut validated = retry.is_some();
     // With this flag, the harness completes the handshake first, so that the fuzzer starts at 1-RTT.
     if flags & 4 != 0 {
         client.destination = server_id;
         let finished = [0x06, 0x00, 0x03, b'f', b'i', b'n'];
-        let mut datagram = client.packet(1, &finished, 0, 0, false)?;
+        let datagram = client.packet(1, &finished, 0, 0, false)?;
         received += datagram.len() as u64;
         validated = true;
-        server.receive(&mut datagram, time);
+        server.receive(OwnedBuffer::from(datagram), time);
         assert!(server.is_handshake_confirmed());
     }
     let mut output = [0; DATAGRAM_SIZE];
+    let mut reader = BufferList::new();
     loop {
         let op = input.byte()?;
         match op & 7 {
             0 => {
-                let mut datagram = input.bytes()?.to_vec();
+                let datagram = input.bytes()?.to_vec();
                 received += datagram.len() as u64;
-                server.receive(&mut datagram, time);
+                server.receive(OwnedBuffer::from(datagram), time);
             }
             level @ 1..=3 => {
                 let level = usize::from(level - 1);
@@ -295,13 +301,12 @@ fn run(data: &[u8]) -> Option<()> {
                     client.destination = server_id;
                 }
                 let pad = level == 0 || op & 16 != 0;
-                let Some(mut datagram) = client.packet(level, input.bytes()?, delta, flip, pad)
-                else {
+                let Some(datagram) = client.packet(level, input.bytes()?, delta, flip, pad) else {
                     continue;
                 };
                 received += datagram.len() as u64;
                 validated |= level == 1;
-                server.receive(&mut datagram, time);
+                server.receive(OwnedBuffer::from(datagram), time);
             }
             4 => {
                 time += Duration::from_millis(u64::from(input.byte()?) * 10);
@@ -316,6 +321,22 @@ fn run(data: &[u8]) -> Option<()> {
             6 => {
                 let reason = input.bytes()?;
                 server.close(VarInt::from_u32(u32::from(op >> 3)), reason, time);
+            }
+            _ if op & 8 != 0 => {
+                // A read of one of the first four streams of each kind and initiator, or of every stream with something to read.
+                let size_limit = usize::from(input.byte()?) * 16;
+                if op & 16 != 0 {
+                    let stream = StreamId::new(u64::from(op >> 5)).unwrap();
+                    let _ = server.read(stream, &mut reader, size_limit);
+                } else {
+                    while let Some(stream) = server.readable() {
+                        match server.read(stream, &mut reader, size_limit) {
+                            Ok(_) | Err(ReadError::Reset(_)) => {}
+                            Err(ReadError::Unknown) => panic!("a readable stream is unknown"),
+                        }
+                    }
+                }
+                reader.clear();
             }
             _ => server.ping(),
         }

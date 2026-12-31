@@ -143,15 +143,15 @@ fn exchange_with(
     for _ in 0..60 {
         let from_ours = flush(ours, time);
         for datagram in &from_ours {
-            for mut response in quinn.receive(datagram, time) {
+            for response in quinn.receive(datagram, time) {
                 if !ours.receive_retry(connector, &response).unwrap() {
-                    ours.receive(&mut response, time);
+                    ours.receive(owned(&response), time);
                 }
             }
         }
         let from_quinn = quinn.flush(time);
-        for mut datagram in from_quinn.iter().cloned() {
-            ours.receive(&mut datagram, time);
+        for datagram in &from_quinn {
+            ours.receive(owned(datagram), time);
         }
         if from_ours.is_empty() && from_quinn.is_empty() {
             let next = [ours.deadline(), quinn.deadline()]

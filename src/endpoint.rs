@@ -26,6 +26,7 @@ use aes::{
     Aes128,
     cipher::{Array, BlockCipherEncrypt, KeyInit},
 };
+use base_buffer::OwnedBuffer;
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -135,7 +136,7 @@ impl Handle {
 
 /// What a datagram is for.
 pub enum Received<S: QuicSession> {
-    /// The connection with this handle, to which the caller passes the datagram.
+    /// The connection with this handle, to which the caller passes the datagram, as the buffer it was received into.
     Connection(Handle),
     /// A new connection, with this handle, which has taken the datagram.
     Accepted(Handle, Box<Connection<S>>),
@@ -364,7 +365,8 @@ impl<A: QuicAccept, R: RandomSource> Endpoint<A, R> {
             return Received::Dropped;
         };
         let mut connection = Box::new(connection);
-        connection.receive(datagram, time.monotonic);
+        // Copied, once for each connection accepted, so that the connection takes it as it takes every other.
+        connection.receive(OwnedBuffer::from(datagram.to_vec()), time.monotonic);
         // A datagram whose Initial packet does not open leaves no state, nor one that closed the connection, which then has nothing to send.
         if !connection.has_processed()
             || matches!(connection.state(), State::Draining | State::Closed)

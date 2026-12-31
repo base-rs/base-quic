@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::retry::RetryTokens;
-use crate::support;
 use crate::support::faulty::Faulty;
+use crate::support::{self, owned};
 use crate::tls::QuicConnection;
 use crate::transport_parameters::PreferredAddress;
 use crate::wire::SystemRandom;
@@ -12,6 +12,7 @@ use base_endpoint::tls::{Acceptor, Connector, TlsSession};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 mod quinn;
+mod streams;
 
 const TIME: Duration = Duration::from_secs(10);
 
@@ -90,7 +91,7 @@ fn accept_with(
     )
     .unwrap();
     for datagram in datagrams {
-        server.receive(datagram, TIME);
+        server.receive(owned(datagram), TIME);
     }
     server
 }
@@ -129,17 +130,17 @@ fn exchange(client: &mut Peer, server: &mut Peer, mut time: Duration) -> (Log, D
     let mut log = Log::default();
     for _ in 0..40 {
         let from_client = flush(client, time);
-        for mut datagram in from_client.iter().cloned() {
+        for datagram in from_client.iter().cloned() {
             log.client
                 .push((datagram.len(), datagram[0] & 0xb0 == 0x80));
-            server.receive(&mut datagram, time);
+            server.receive(owned(&datagram), time);
         }
         let from_server = flush(server, time);
         assert!(server.address_validated || server.sent_size <= 3 * server.received_size);
-        for mut datagram in from_server.iter().cloned() {
+        for datagram in from_server.iter().cloned() {
             log.server
                 .push((datagram.len(), datagram[0] & 0xb0 == 0x80));
-            client.receive(&mut datagram, time);
+            client.receive(owned(&datagram), time);
         }
         if from_client.is_empty() && from_server.is_empty() {
             let next = [client.deadline(), server.deadline()]
@@ -249,8 +250,8 @@ fn a_server_sends_at_most_three_times_what_it_received_until_the_address_is_vali
     assert_eq!(sent as u64, 3 * server.received_size);
     assert!(server.is_amplification_limited());
     assert_eq!(server.deadline(), Some(TIME + HANDSHAKE_IDLE_TIMEOUT_LIMIT));
-    for mut datagram in flight {
-        client.receive(&mut datagram, TIME);
+    for datagram in flight {
+        client.receive(owned(&datagram), TIME);
     }
     // The client's acknowledgments lift the limit, and its first Handshake packet validates its address; the handshake completes.
     assert!(!server.address_validated);
@@ -323,7 +324,7 @@ fn a_client_follows_one_retry() {
     long_source.extend(&retry[header_size..]);
     assert!(!client.receive_retry(&connector, &long_source).unwrap());
     // `receive` drops a Retry, which `receive_retry` takes.
-    client.receive(&mut retry.clone(), TIME);
+    client.receive(owned(&retry.clone()), TIME);
     assert_eq!(client.retry_source, None);
     assert!(client.receive_retry(&connector, &retry).unwrap());
     // At most one.
@@ -398,7 +399,7 @@ fn closing_sends_connection_close_and_ends_after_three_probe_timeouts() {
     assert!(flush(&mut server, time).is_empty());
     let mut answers = Vec::new();
     for _ in 0..4 {
-        client.receive(&mut [0x40; 30], time);
+        client.receive(owned(&[0x40; 30]), time);
         answers.push(flush(&mut client, time).len());
     }
     assert_eq!(answers, [1, 1, 0, 1]);
@@ -411,7 +412,7 @@ fn closing_sends_connection_close_and_ends_after_three_probe_timeouts() {
         assert_eq!(peer.state(), State::Closed);
         assert_eq!(peer.deadline(), None);
         assert!(flush(peer, end).is_empty());
-        peer.receive(&mut [0x40; 30], end);
+        peer.receive(owned(&[0x40; 30]), end);
     }
 }
 
@@ -426,7 +427,7 @@ fn an_application_close_during_the_handshake_is_an_application_error() {
     let mut datagrams = flush(&mut server, TIME);
     assert_eq!(datagrams.len(), 1);
     for datagram in &mut datagrams {
-        client.receive(datagram, TIME);
+        client.receive(owned(datagram), TIME);
     }
     let Some(ConnectionError::Remote(close)) = client.error() else {
         panic!("{:?}", client.error());
@@ -588,7 +589,7 @@ fn sealed_in(
 
 /// Sends `frames` from `from` in a packet at `level`, which `to` receives.
 fn inject(from: &mut Peer, to: &mut Peer, level: Level, frames: &[u8], time: Duration) {
-    to.receive(&mut sealed(from, level, frames, 0), time);
+    to.receive(owned(&sealed(from, level, frames, 0)), time);
 }
 
 /// The transport error that closed `peer`.
@@ -664,12 +665,12 @@ fn frames_without_streams_or_identifiers_are_taken_in_stride() {
     challenge.extend([7; PATH_DATA_SIZE]);
     inject(&mut client, &mut server, Level::OneRtt, &challenge, time);
     assert_eq!(server.path_response, Some([7; PATH_DATA_SIZE]));
-    let mut datagrams = flush(&mut server, time);
+    let datagrams = flush(&mut server, time);
     assert_eq!(datagrams.len(), 1);
     // In a datagram padded to 1200 bytes (§8.2.2).
     assert_eq!(datagrams[0].len(), DATAGRAM_SIZE);
     assert_eq!(server.path_response, None);
-    client.receive(&mut datagrams[0], time);
+    client.receive(owned(&datagrams[0]), time);
     assert_eq!(client.error(), None);
 }
 
@@ -697,8 +698,8 @@ fn a_frame_not_allowed_at_its_level_closes_the_connection() {
     let defaults = TransportParameters::default();
     let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
     // The server's first flight gives the client Handshake keys; its Handshake packet then carries PATH_CHALLENGE.
-    for mut datagram in flush(&mut server, TIME) {
-        client.receive(&mut datagram, TIME);
+    for datagram in flush(&mut server, TIME) {
+        client.receive(owned(&datagram), TIME);
     }
     let mut challenge = vec![0x1a];
     challenge.extend([7; PATH_DATA_SIZE]);
@@ -734,17 +735,16 @@ fn constructors_refuse_what_the_connection_cannot_carry() {
         refused(connect(Version::V1, &parameters, &original[..7])),
         io::ErrorKind::InvalidInput
     );
+    // Streams are carried.
+    let streams = TransportParameters {
+        initial_max_streams_bidi: 1,
+        initial_max_streams_uni: 1,
+        ..parameters
+    };
+    assert!(connect(Version::V1, &streams, &original).is_ok());
     for parameters in [
         TransportParameters {
             retry_source_connection_id: Some(id(4)),
-            ..parameters
-        },
-        TransportParameters {
-            initial_max_streams_bidi: 1,
-            ..parameters
-        },
-        TransportParameters {
-            initial_max_streams_uni: 1,
             ..parameters
         },
         TransportParameters {
@@ -776,8 +776,8 @@ fn constructors_refuse_what_the_connection_cannot_carry() {
         Connection::accept(&acceptor, header, &parameters, id(SERVER_ID), retry, TIME)
     };
     assert!(accept(&long_header(&first), None).is_ok());
-    let streams = TransportParameters {
-        initial_max_streams_bidi: 1,
+    let datagrams = TransportParameters {
+        max_datagram_frame_size: Some(1200),
         ..parameters
     };
     let preferred = TransportParameters {
@@ -789,7 +789,7 @@ fn constructors_refuse_what_the_connection_cannot_carry() {
         }),
         ..parameters
     };
-    for parameters in [streams, preferred] {
+    for parameters in [datagrams, preferred] {
         assert_eq!(
             refused(Connection::accept(
                 &acceptor,
@@ -840,19 +840,19 @@ fn the_rest_of_a_datagram_that_does_not_parse_is_dropped() {
     truncated.extend([CLIENT_ID; 8]);
     truncated.push(8);
     truncated.extend([SERVER_ID; 8]);
-    for mut datagram in [
+    for datagram in [
         // A long header cut short; one of another version; an Initial packet cut short after its header.
         vec![0x80],
         vec![0xc0, 0, 0, 0, 5, 0, 0],
         truncated,
     ] {
-        client.receive(&mut datagram, time);
+        client.receive(owned(&datagram), time);
     }
     // A packet of another version ends the datagram, and the PING after it is not read.
     let largest = client.spaces[2].received.largest();
     let mut datagram = vec![0xc0, 0, 0, 0, 5, 0, 0];
     datagram.extend(sealed(&mut server, Level::OneRtt, &[0x01], 0));
-    client.receive(&mut datagram, time);
+    client.receive(owned(&datagram), time);
     assert_eq!(client.spaces[2].received.largest(), largest);
     assert_eq!(client.error(), None);
 }
@@ -880,11 +880,11 @@ fn a_packet_without_the_fixed_bit_is_dropped_unless_the_quic_bit_is_greased() {
     inject(&mut client, &mut server, Level::OneRtt, &[0x01], TIME);
     assert!(server.spaces[2].received.largest() > largest);
     let largest = client.spaces[2].received.largest();
-    let mut datagram = sealed(&mut server, Level::OneRtt, &[0x01], 0x40);
-    client.receive(&mut datagram, TIME);
+    let datagram = sealed(&mut server, Level::OneRtt, &[0x01], 0x40);
+    client.receive(owned(&datagram), TIME);
     assert_eq!(client.spaces[2].received.largest(), largest);
-    let mut datagram = sealed(&mut client, Level::OneRtt, &[0x01], 0x40);
-    server.receive(&mut datagram, TIME);
+    let datagram = sealed(&mut client, Level::OneRtt, &[0x01], 0x40);
+    server.receive(owned(&datagram), TIME);
     assert!(server.spaces[2].received.largest() > largest);
     assert_eq!((client.error(), server.error()), (None, None));
 }
@@ -893,10 +893,10 @@ fn a_packet_without_the_fixed_bit_is_dropped_unless_the_quic_bit_is_greased() {
 fn a_duplicate_packet_is_not_processed_again() {
     let (mut client, mut server, time) = established();
     let datagram = sealed(&mut client, Level::OneRtt, &[0x01], 0);
-    server.receive(&mut datagram.clone(), time);
+    server.receive(owned(&datagram.clone()), time);
     let (_, time) = exchange(&mut client, &mut server, time);
     // Acknowledged once, and not again.
-    server.receive(&mut datagram.clone(), time);
+    server.receive(owned(&datagram.clone()), time);
     assert_eq!(server.deadline(), None);
     assert!(flush(&mut server, time + Duration::from_secs(1)).is_empty());
 }
@@ -905,8 +905,8 @@ fn a_duplicate_packet_is_not_processed_again() {
 fn a_packet_with_reserved_bits_or_without_frames_closes_the_connection() {
     for (payload, flip) in [(&[0x01][..], 0x08), (&[][..], 0)] {
         let (mut client, mut server, time) = established();
-        let mut datagram = sealed(&mut client, Level::OneRtt, payload, flip);
-        server.receive(&mut datagram, time);
+        let datagram = sealed(&mut client, Level::OneRtt, payload, flip);
+        server.receive(owned(&datagram), time);
         assert_eq!(
             local_error(&server),
             Some((TransportErrorCode::PROTOCOL_VIOLATION, Some(0)))
@@ -934,9 +934,9 @@ fn handshake_data_left_behind_when_the_session_moves_on_closes_the_connection() 
         TIME,
     )
     .unwrap();
-    server.receive(&mut sealed(&mut client, Level::Initial, &frame, 0), TIME);
+    server.receive(owned(&sealed(&mut client, Level::Initial, &frame, 0)), TIME);
     for datagram in &mut first {
-        server.receive(datagram, TIME);
+        server.receive(owned(datagram), TIME);
     }
     assert_eq!(
         local_error(&server),
@@ -1055,11 +1055,11 @@ fn a_packet_too_small_for_header_protection_is_padded() {
     let (_, time) = exchange(&mut client, &mut server, time);
     assert!(!server.spaces[2].received.has_unacknowledged());
     server.handshake_done_pending = true;
-    let mut datagrams = flush(&mut server, time);
+    let datagrams = flush(&mut server, time);
     // HANDSHAKE_DONE alone, after a 1-byte packet number, and PADDING to the end of the sample.
     assert_eq!(datagrams.len(), 1);
     assert_eq!(datagrams[0].len(), 1 + 8 + PROTECTED_SIZE_LOWER_LIMIT);
-    client.receive(&mut datagrams[0], time);
+    client.receive(owned(&datagrams[0]), time);
     assert_eq!(client.error(), None);
     assert!(client.spaces[2].received.has_unacknowledged());
     // No packet with less room than that.
@@ -1176,10 +1176,10 @@ fn packets_that_fail_to_open_beyond_the_integrity_limit_close_the_connection() {
         *forged.last_mut().unwrap() ^= 1;
         forged
     };
-    server.receive(&mut forged(), TIME);
+    server.receive(owned(&forged()), TIME);
     assert_eq!(server.error(), None);
     acceptor.faults().integrity_limit = Some(1);
-    server.receive(&mut forged(), TIME);
+    server.receive(owned(&forged()), TIME);
     assert_eq!(
         local_error(&server),
         Some((TransportErrorCode::AEAD_LIMIT_REACHED, Some(0)))
@@ -1227,27 +1227,36 @@ fn a_server_drops_initial_packets_in_small_datagrams_and_a_client_those_with_tok
     let defaults = TransportParameters::default();
     let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
     let largest = server.spaces[0].received.largest();
-    let mut small = sealed_in(
+    let small = sealed_in(
         &mut client,
         Level::Initial,
         &[0x01],
         0,
         Some(DATAGRAM_SIZE - 1),
     );
-    server.receive(&mut small, TIME);
+    server.receive(owned(&small), TIME);
     assert_eq!(server.spaces[0].received.largest(), largest);
-    server.receive(&mut sealed(&mut client, Level::Initial, &[0x01], 0), TIME);
+    server.receive(
+        owned(&sealed(&mut client, Level::Initial, &[0x01], 0)),
+        TIME,
+    );
     assert!(server.spaces[0].received.largest() > largest);
     // The client, with the server's first flight, still has its Initial keys.
-    for mut datagram in flush(&mut server, TIME) {
-        client.receive(&mut datagram, TIME);
+    for datagram in flush(&mut server, TIME) {
+        client.receive(owned(&datagram), TIME);
     }
     let largest = client.spaces[0].received.largest();
     server.token = vec![9];
-    client.receive(&mut sealed(&mut server, Level::Initial, &[0x01], 0), TIME);
+    client.receive(
+        owned(&sealed(&mut server, Level::Initial, &[0x01], 0)),
+        TIME,
+    );
     assert_eq!(client.spaces[0].received.largest(), largest);
     server.token = Vec::new();
-    client.receive(&mut sealed(&mut server, Level::Initial, &[0x01], 0), TIME);
+    client.receive(
+        owned(&sealed(&mut server, Level::Initial, &[0x01], 0)),
+        TIME,
+    );
     assert!(client.spaces[0].received.largest() > largest);
 }
 
@@ -1276,8 +1285,8 @@ fn a_client_frees_its_initial_handshake_data_with_its_first_handshake_packet() {
     let (connector, acceptor) = providers();
     let defaults = TransportParameters::default();
     let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
-    for mut datagram in flush(&mut server, TIME) {
-        client.receive(&mut datagram, TIME);
+    for datagram in flush(&mut server, TIME) {
+        client.receive(owned(&datagram), TIME);
     }
     assert!(client.spaces[0].crypto.capacity() > 0);
     let sent = flush(&mut client, TIME);
@@ -1307,12 +1316,15 @@ fn an_ack_alone_in_a_whole_datagram_leaves_nothing_due_though_it_lists_too_few_r
     let (connector, acceptor) = providers();
     let defaults = TransportParameters::default();
     let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
-    for mut datagram in flush(&mut server, TIME) {
-        client.receive(&mut datagram, TIME);
+    for datagram in flush(&mut server, TIME) {
+        client.receive(owned(&datagram), TIME);
     }
     // A server Initial packet lost makes two ranges, and a token as long as a Retry may carry leaves room for one.
     server.spaces[0].next += 1;
-    client.receive(&mut sealed(&mut server, Level::Initial, &[0x01], 0), TIME);
+    client.receive(
+        owned(&sealed(&mut server, Level::Initial, &[0x01], 0)),
+        TIME,
+    );
     client.token = vec![0xaa; 1150];
     let mut sent = 0;
     let mut output = [0; DATAGRAM_SIZE];
@@ -1336,13 +1348,13 @@ fn a_ping_is_acknowledged_and_restarts_the_idle_timeout_once() {
     let second = Duration::from_secs(1);
     // Only the first ack-eliciting packet since one was processed restarts it.
     client.ping();
-    let mut first = flush(&mut client, time + second);
+    let first = flush(&mut client, time + second);
     assert_eq!(first.len(), 1);
     client.ping();
     assert_eq!(flush(&mut client, time + 2 * second).len(), 1);
     assert_eq!(client.deadline(), Some(time + 6 * second));
     // The server acknowledges it.
-    server.receive(&mut first[0], time + second);
+    server.receive(owned(&first[0]), time + second);
     let (_, end) = exchange(&mut client, &mut server, time + second);
     assert!(end > time + second);
     assert_eq!(
@@ -1357,9 +1369,9 @@ fn a_ping_is_acknowledged_and_restarts_the_idle_timeout_once() {
 fn a_reason_too_long_for_a_datagram_is_cut_to_fit() {
     let (mut client, mut server, time) = established();
     client.close(VarInt::from_u32(9), &[b'x'; 2000], time);
-    let mut datagrams = flush(&mut client, time);
+    let datagrams = flush(&mut client, time);
     assert_eq!(datagrams.len(), 1);
-    server.receive(&mut datagrams[0], time);
+    server.receive(owned(&datagrams[0]), time);
     let Some(ConnectionError::Remote(close)) = server.error() else {
         panic!("{:?}", server.error());
     };
@@ -1376,12 +1388,15 @@ fn an_ack_with_less_room_than_a_whole_datagram_leaves_what_it_left_out_due() {
     let defaults = TransportParameters::default();
     // After an Initial packet that takes most of the datagram: a client's Handshake packet.
     let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
-    for mut datagram in flush(&mut server, TIME) {
-        client.receive(&mut datagram, TIME);
+    for datagram in flush(&mut server, TIME) {
+        client.receive(owned(&datagram), TIME);
     }
     for _ in 0..12 {
         server.spaces[1].next += 1;
-        client.receive(&mut sealed(&mut server, Level::Handshake, &[0x01], 0), TIME);
+        client.receive(
+            owned(&sealed(&mut server, Level::Handshake, &[0x01], 0)),
+            TIME,
+        );
     }
     // A token that leaves the Handshake packet room for some of its ranges.
     client.token = vec![0xaa; 1092];
@@ -1392,12 +1407,12 @@ fn an_ack_with_less_room_than_a_whole_datagram_leaves_what_it_left_out_due() {
     assert!(handshake.received.has_unacknowledged());
     // It carried an ACK frame, which the server reads.
     assert_eq!(server.spaces[1].largest_acknowledged, None);
-    server.receive(&mut output[..size], TIME);
+    server.receive(owned(&output[..size]), TIME);
     assert!(server.spaces[1].largest_acknowledged.is_some());
     // With no room left for the Handshake packet at all, its acknowledgment waits for the next datagram.
     let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
-    for mut datagram in flush(&mut server, TIME) {
-        client.receive(&mut datagram, TIME);
+    for datagram in flush(&mut server, TIME) {
+        client.receive(owned(&datagram), TIME);
     }
     client.token = vec![0xaa; 1120];
     client.send(&mut output, TIME).unwrap();
@@ -1412,7 +1427,10 @@ fn an_ack_with_less_room_than_a_whole_datagram_leaves_what_it_left_out_due() {
     let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
     for _ in 0..12 {
         client.spaces[0].next += 1;
-        server.receive(&mut sealed(&mut client, Level::Initial, &[0x01], 0), TIME);
+        server.receive(
+            owned(&sealed(&mut client, Level::Initial, &[0x01], 0)),
+            TIME,
+        );
     }
     server.sent_size = 3 * server.received_size - 64;
     let next = server.spaces[0].next;
@@ -1428,7 +1446,10 @@ fn an_ack_that_no_whole_datagram_fits_stops_being_due() {
     let (mut client, mut server) = start(&connector, &acceptor, &defaults, &defaults);
     // A token too long for an Initial packet, and a PING from the server that calls for an acknowledgment at once.
     client.token = vec![0xaa; 1300];
-    client.receive(&mut sealed(&mut server, Level::Initial, &[0x01], 0), TIME);
+    client.receive(
+        owned(&sealed(&mut server, Level::Initial, &[0x01], 0)),
+        TIME,
+    );
     assert!(client.deadline().is_some_and(|deadline| deadline <= TIME));
     assert!(flush(&mut client, TIME).is_empty());
     assert!(client.deadline().is_none_or(|deadline| deadline > TIME));

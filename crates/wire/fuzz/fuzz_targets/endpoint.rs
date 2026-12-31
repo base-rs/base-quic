@@ -544,7 +544,10 @@ impl Harness {
             self.time.monotonic,
         )
         .expect("the harness's parameters and identifiers are accepted");
-        connection.receive(&mut datagram.to_vec(), self.time.monotonic);
+        connection.receive(
+            base_buffer::OwnedBuffer::from(datagram.to_vec()),
+            self.time.monotonic,
+        );
         match connection.state() {
             State::Draining | State::Closed => Expected::Dropped,
             _ => Expected::Accepted,
