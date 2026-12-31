@@ -10,6 +10,8 @@ cargo-fuzz = true
 [dependencies]
 # For `TlsSession`, which the fuzz targets' sessions implement: the version base-quic's workspace names, so that both are one crate.
 base-endpoint = "0.9.0"
+# The buffers a connection receives datagrams in and gives stream data through.
+base-buffer = "0.5.3"
 base-quic = { path = "../../.." }
 base-quic-wire = { path = ".." }
 libfuzzer-sys = "0.4.13"
@@ -38,6 +40,13 @@ bench = false
 [[bin]]
 name = "crypto_stream"
 path = "fuzz_targets/crypto_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stream_receive"
+path = "fuzz_targets/stream_receive.rs"
 test = false
 doc = false
 bench = false

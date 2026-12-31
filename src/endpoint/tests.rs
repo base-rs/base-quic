@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::connection::{ConnectionError, State};
-use crate::support::{self, faulty::Faulty};
+use crate::support::{self, faulty::Faulty, owned};
 use crate::tls::{QuicConnect, QuicConnection};
 use crate::wire::{
     Codepoint, ConnectionIdCodec, ConnectionIdCodecs, IssueError, LongHeader, Remaining,
@@ -129,7 +129,7 @@ impl Host {
             Received::Connection(handle) => {
                 assert_eq!(shown, format!("Connection({handle:?})"));
                 self.connection(handle)
-                    .receive(&mut datagram, time.monotonic);
+                    .receive(owned(&datagram), time.monotonic);
                 Outcome::Connection(handle)
             }
             Received::Accepted(handle, connection) => {
@@ -201,9 +201,9 @@ fn flush_size(connector: &Faulty<Connector>) -> usize {
 }
 
 /// Passes a datagram to `client`, as a Retry if it is one.
-fn deliver(client: &mut Peer, connector: &Faulty<Connector>, mut datagram: Vec<u8>) {
+fn deliver(client: &mut Peer, connector: &Faulty<Connector>, datagram: Vec<u8>) {
     if !client.receive_retry(connector, &datagram).unwrap() {
-        client.receive(&mut datagram, TIME);
+        client.receive(owned(&datagram), TIME);
     }
 }
 
@@ -481,8 +481,8 @@ fn a_client_ignores_version_negotiation_it_should() {
     ];
     let mut client = connect(&connector);
     let first = flush(&mut client, TIME);
-    for mut datagram in ignored {
-        client.receive(&mut datagram, TIME);
+    for datagram in ignored {
+        client.receive(owned(&datagram), TIME);
         assert_eq!(client.state(), State::Handshaking);
     }
     // Nor after a Retry.
@@ -499,7 +499,7 @@ fn a_client_ignores_version_negotiation_it_should() {
         )
         .unwrap();
     assert!(client.receive_retry(&connector, retry).unwrap());
-    client.receive(&mut valid.clone(), TIME);
+    client.receive(owned(&valid.clone()), TIME);
     assert_eq!(client.state(), State::Handshaking);
 
     // Nor once the server has been heard.
@@ -510,19 +510,19 @@ fn a_client_ignores_version_negotiation_it_should() {
     for reply in flush(host.connection(Handle(0)), TIME) {
         deliver(&mut client, &connector, reply);
     }
-    client.receive(&mut valid.clone(), TIME);
+    client.receive(owned(&valid.clone()), TIME);
     assert_eq!(client.state(), State::Handshaking);
 
     // A server's connection reads none, even one that answers its identifiers.
     let server_id = *host.connection(Handle(0)).local_id();
-    let mut to_server = negotiation(&server_id, &id(ORIGINAL_DESTINATION), &other);
-    host.connection(Handle(0)).receive(&mut to_server, TIME);
+    let to_server = negotiation(&server_id, &id(ORIGINAL_DESTINATION), &other);
+    host.connection(Handle(0)).receive(owned(&to_server), TIME);
     assert_eq!(host.connection(Handle(0)).state(), State::Handshaking);
 
     // A client that has heard nothing else gives up.
     let mut client = connect(&connector);
     flush(&mut client, TIME);
-    client.receive(&mut valid.clone(), TIME);
+    client.receive(owned(&valid.clone()), TIME);
     assert_eq!(client.state(), State::Closed);
     assert_eq!(client.error(), Some(&ConnectionError::VersionNegotiation));
 }
@@ -893,10 +893,10 @@ fn checks_its_configuration() {
         endpoint(&[1], TransportParameters::default()),
         Err(io::ErrorKind::InvalidInput)
     );
-    let streams = TransportParameters {
-        initial_max_streams_bidi: 1,
+    let datagrams = TransportParameters {
+        max_datagram_frame_size: Some(1200),
         ..TransportParameters::default()
     };
-    assert_eq!(endpoint(&[], streams), Err(io::ErrorKind::InvalidInput));
+    assert_eq!(endpoint(&[], datagrams), Err(io::ErrorKind::InvalidInput));
     assert_eq!(endpoint(&[], TransportParameters::default()), Ok(()));
 }

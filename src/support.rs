@@ -10,6 +10,11 @@ use base_endpoint::tls::{Acceptor, Configuration, Connector, Identity, TrustStor
 
 pub(crate) mod faulty;
 
+/// A datagram received into a buffer of its own, as a connection takes it.
+pub(crate) fn owned(datagram: &[u8]) -> base_buffer::OwnedBuffer {
+    base_buffer::OwnedBuffer::from(datagram.to_vec())
+}
+
 /// A client and a server of the default provider, the client trusting the server's self-signed certificate for `localhost`.
 pub(crate) fn providers() -> (Connector, Acceptor) {
     providers_for(vec!["localhost".to_owned()])

@@ -40,7 +40,7 @@ fn a_client_refuses_a_servers_parameters() {
 fn a_server_refuses_parameters_its_connections_would() {
     let (_, credentials, _) = simulation(1, 1, LinkConfiguration::IDEAL);
     let parameters = TransportParameters {
-        initial_max_streams_bidi: 1,
+        max_datagram_frame_size: Some(1200),
         ..TransportParameters::default()
     };
     let refused = Server::new(

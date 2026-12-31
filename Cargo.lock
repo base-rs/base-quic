@@ -228,9 +228,9 @@ dependencies = [
 
 [[package]]
 name = "base-buffer"
-version = "0.5.1"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfb7c49f1aaa1cb10b0b2b6e141fd02748ca80203f76b384a74ed981f320be4b"
+checksum = "83224a382094a5e800d2c821591c9369869901ead594b9cd4847dcbcaafd52cc"
 
 [[package]]
 name = "base-console"
@@ -300,6 +300,7 @@ name = "base-quic"
 version = "0.0.0"
 dependencies = [
  "aes",
+ "base-buffer",
  "base-endpoint",
  "base-quic-wire",
  "bytes",
@@ -320,6 +321,7 @@ dependencies = [
 name = "base-quic-simulator"
 version = "0.0.0"
 dependencies = [
+ "base-buffer",
  "base-endpoint",
  "base-quic",
  "bytes",

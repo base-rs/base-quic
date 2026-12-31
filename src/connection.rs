@@ -3,7 +3,7 @@
 
 //! A QUIC connection over datagrams, without I/O: its handshake ([RFC 9000 §7](https://www.rfc-editor.org/rfc/rfc9000.html#section-7), [RFC 9001](https://www.rfc-editor.org/rfc/rfc9001.html)), the packets that carry it, and how it closes ([§10](https://www.rfc-editor.org/rfc/rfc9000.html#section-10)).
 //!
-//! A client starts a [`Connection`] with [`connect`](Connection::connect), and a server with [`accept`](Connection::accept) on a client's first Initial packet. The caller passes each datagram the connection receives to [`receive`](Connection::receive), except that a client passes one that starts with a Retry packet to [`receive_retry`](Connection::receive_retry). After each, after [`close`](Connection::close) and [`ping`](Connection::ping), and at each [`deadline`](Connection::deadline) once it has called [`on_deadline`](Connection::on_deadline), it calls [`send`](Connection::send) until it returns `None`, and sends each datagram it writes. Time is the caller's monotonic clock, as a [`Duration`] since an epoch of its choosing.
+//! A client starts a [`Connection`] with [`connect`](Connection::connect), and a server with [`accept`](Connection::accept) on a client's first Initial packet. The caller passes each datagram the connection receives to [`receive`](Connection::receive), except that a client passes one that starts with a Retry packet to [`receive_retry`](Connection::receive_retry). It reads the streams [`readable`](Connection::readable) gives with [`read`](Connection::read). After each datagram, after [`close`](Connection::close), [`ping`](Connection::ping) and `read`, and at each [`deadline`](Connection::deadline) once it has called [`on_deadline`](Connection::on_deadline), it calls [`send`](Connection::send) until it returns `None`, and sends each datagram it writes. Time is the caller's monotonic clock, as a [`Duration`] since an epoch of its choosing.
 //!
 //! # Packets
 //!
@@ -11,7 +11,7 @@
 //!
 //! # So far
 //!
-//! There is no loss recovery: nothing lost is sent again, and the probe timeout is RFC 9002's before any round trip is measured. Streams and DATAGRAM frames are not yet carried, so a connection advertises none, and closes when the peer sends one. Connection identifiers beyond the first, paths, tokens for later connections and compatible version negotiation ([RFC 9368](https://www.rfc-editor.org/rfc/rfc9368.html)) come later: a client that receives Version Negotiation closes, and connecting again with another version is its caller's.
+//! There is no loss recovery: nothing lost is sent again, among it MAX_DATA and MAX_STREAM_DATA, and the probe timeout is RFC 9002's before any round trip is measured. A connection receives on the streams the peer opens ([`stream`](crate::stream)), but opens none and sends on none yet: it takes MAX_STREAM_DATA and STOP_SENDING for the peer's bidirectional streams without acting on them, and gives the peer no more streams than its transport parameters do. DATAGRAM frames are not yet carried, so a connection advertises none, and closes when the peer sends one. Connection identifiers beyond the first, paths, tokens for later connections and compatible version negotiation ([RFC 9368](https://www.rfc-editor.org/rfc/rfc9368.html)) come later: a client that receives Version Negotiation closes, and connecting again with another version is its caller's.
 
 use crate::TransportErrorCode;
 use crate::ack::ReceivedPackets;
@@ -19,6 +19,7 @@ use crate::crypto::{Crypto, OpenError};
 use crate::frame::{AckEncoding, ConnectionClose, Frame, Frames, PATH_DATA_SIZE, PacketKind};
 use crate::protection::{PROTECTED_SIZE_LOWER_LIMIT, tls_version};
 use crate::retry;
+use crate::stream::{Read, ReadError, Refused, StreamId, Streams};
 use crate::tls::{Level, QuicAccept, QuicConnect, QuicSession, TAG_SIZE};
 use crate::transport_parameters::{Role, TransportParameters};
 use crate::wire::{
@@ -26,6 +27,7 @@ use crate::wire::{
     LongPacketType, MINIMUM_INITIAL_DATAGRAM_SIZE, PacketNumber, ShortHeaderFields, VarInt,
     Version, VersionNegotiation,
 };
+use base_buffer::{BufferList, OwnedBuffer, SharedBuffer};
 use std::io;
 use std::time::Duration;
 
@@ -153,6 +155,7 @@ impl From<TransportErrorCode> for Stop {
 }
 
 /// A packet found in a datagram.
+#[derive(Clone, Copy)]
 struct Located {
     level: Level,
     packet_number_offset: usize,
@@ -179,7 +182,20 @@ struct Built {
     handshake_done: bool,
     ping: bool,
     path_response: bool,
+    /// Whether it carried the connection's data limit, and how many of the streams' limits queued it took.
+    data_limit: bool,
+    stream_limit_count: usize,
     ack_eliciting: bool,
+}
+
+/// A packet opened in place, whose frames are yet to be processed.
+#[derive(Clone, Copy)]
+struct OpenedPacket {
+    first_octet: u8,
+    packet_number: PacketNumber,
+    key_phase_started: bool,
+    /// Where its frames lie in the datagram.
+    plaintext: (usize, usize),
 }
 
 /// A QUIC connection.
@@ -219,6 +235,7 @@ pub struct Connection<S: QuicSession> {
     previous_keys_until: Option<Duration>,
     /// Whether a CONNECTION_CLOSE is waiting to be sent.
     close_pending: bool,
+    streams: Streams,
 }
 
 impl<S: QuicSession> Connection<S> {
@@ -226,7 +243,7 @@ impl<S: QuicSession> Connection<S> {
     ///
     /// # Errors
     ///
-    /// `InvalidInput` if `version` is not 1 or 2, `original_destination` is shorter than 8 bytes, or `parameters` carry a server's parameter, advertise streams or DATAGRAM frames, which the connection does not yet carry, or do not encode; the connector's error if it fails.
+    /// `InvalidInput` if `version` is not 1 or 2, `original_destination` is shorter than 8 bytes, or `parameters` carry a server's parameter, advertise DATAGRAM frames, which the connection does not yet carry, or do not encode; the connector's error if it fails.
     pub fn connect<C: QuicConnect<Session = S>>(
         connector: &C,
         server_name: &str,
@@ -278,7 +295,7 @@ impl<S: QuicSession> Connection<S> {
     ///
     /// # Errors
     ///
-    /// `InvalidInput` if `initial` is not of version 1 or 2, its identifiers are longer than 20 bytes, the original destination identifier is shorter than 8 bytes, or `parameters` advertise streams, DATAGRAM frames or a preferred address, which the connection does not yet carry, or do not encode; the acceptor's error if it fails.
+    /// `InvalidInput` if `initial` is not of version 1 or 2, its identifiers are longer than 20 bytes, the original destination identifier is shorter than 8 bytes, or `parameters` advertise DATAGRAM frames or a preferred address, which the connection does not yet carry, or do not encode; the acceptor's error if it fails.
     pub fn accept<A: QuicAccept<Session = S>>(
         acceptor: &A,
         initial: &LongHeader<'_>,
@@ -368,6 +385,7 @@ impl<S: QuicSession> Connection<S> {
             idle_restart_on_send: true,
             previous_keys_until: None,
             close_pending: false,
+            streams: Streams::new(role, &local_parameters),
         }
     }
 
@@ -426,8 +444,53 @@ impl<S: QuicSession> Connection<S> {
         self.ping_pending = true;
     }
 
-    /// Takes a datagram from the peer, opening its packets in place.
-    pub fn receive(&mut self, datagram: &mut [u8], time: Duration) {
+    /// The next stream with something new to read since it was last given: data, its end, or its reset. A stream is given once for whatever arrived until then, however much of it a read takes.
+    pub fn readable(&mut self) -> Option<StreamId> {
+        self.streams.readable()
+    }
+
+    /// Reads up to `size_limit` bytes of `stream` into `output`, moving the windows of the datagrams that carried them without a copy. Once less than half of the stream's window, or of the connection's, is left, the peer is given more in the next 1-RTT packet: the caller calls [`send`](Self::send) after.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Reset`] once the peer has reset the stream, and [`ReadError::Unknown`] for a stream that the peer has not opened, or that this endpoint opens.
+    pub fn read(
+        &mut self,
+        stream: StreamId,
+        output: &mut BufferList,
+        size_limit: usize,
+    ) -> Result<Read, ReadError> {
+        self.streams.read(stream, output, size_limit)
+    }
+
+    /// Takes a datagram from the peer, opening its packets in place. The data of its STREAM frames is kept as windows of it, or copied when small ([`stream`](crate::stream)).
+    pub fn receive(&mut self, mut datagram: OwnedBuffer, time: Duration) {
+        let Some((located, opened)) = self.receive_packets(datagram.data_mut(), time) else {
+            return;
+        };
+        let datagram = datagram.share();
+        let plaintext = &datagram[opened.plaintext.0..opened.plaintext.1];
+        if let Err(stop) = self.process_packet(&located, &opened, plaintext, Some(&datagram), time)
+        {
+            self.stop(stop, time);
+        }
+    }
+
+    /// Takes the datagram a server's connection was accepted from, as [`receive`](Self::receive) does.
+    pub(crate) fn receive_first(&mut self, datagram: &mut [u8], time: Duration) {
+        if self.receive_packets(datagram, time).is_some() {
+            unreachable!(
+                "a server opens no 1-RTT packet until its handshake is confirmed, by the client's Finished, after the client's first datagram"
+            );
+        }
+    }
+
+    /// Processes the datagram's packets but a 1-RTT packet, which is its last, since its header has no length: that one is opened in place and returned, for the caller to process from the datagram shared.
+    fn receive_packets(
+        &mut self,
+        datagram: &mut [u8],
+        time: Duration,
+    ) -> Option<(Located, OpenedPacket)> {
         self.check_idle(time);
         let size = datagram.len();
         self.received_size = self.received_size.saturating_add(size as u64);
@@ -438,31 +501,51 @@ impl<S: QuicSession> Connection<S> {
                 if received_count.is_power_of_two() {
                     self.close_pending = true;
                 }
-                return;
+                return None;
             }
-            Phase::Draining { .. } | Phase::Closed => return,
+            Phase::Draining { .. } | Phase::Closed => return None,
         }
         if self.role == Role::Client
             && let Ok(Header::Long(header)) = Header::parse(datagram, |_| None)
             && header.version() == Version::NEGOTIATION
         {
             self.receive_version_negotiation(header);
-            return;
+            return None;
         }
-        let mut rest = datagram;
-        while !rest.is_empty() {
-            let Some(located) = self.locate(rest, size) else {
-                return;
-            };
-            let (packet, after) = rest.split_at_mut(located.size);
-            if !located.drop
-                && let Err(stop) = self.receive_packet(&located, packet, time)
-            {
-                self.stop(stop, time);
-                return;
+        let mut start = 0;
+        while start < size {
+            let located = self.locate(&datagram[start..], size)?;
+            let end = start + located.size;
+            if !located.drop {
+                let opened = match self.open_packet(&located, &mut datagram[start..end]) {
+                    Ok(Some(opened)) => opened,
+                    Ok(None) => {
+                        start = end;
+                        continue;
+                    }
+                    Err(stop) => {
+                        self.stop(stop, time);
+                        return None;
+                    }
+                };
+                let (from, to) = (start + opened.plaintext.0, start + opened.plaintext.1);
+                let opened = OpenedPacket {
+                    plaintext: (from, to),
+                    ..opened
+                };
+                if located.level == Level::OneRtt {
+                    return Some((located, opened));
+                }
+                if let Err(stop) =
+                    self.process_packet(&located, &opened, &datagram[from..to], None, time)
+                {
+                    self.stop(stop, time);
+                    return None;
+                }
             }
-            rest = after;
+            start = end;
         }
+        None
     }
 
     /// Takes a Version Negotiation packet a client received, which ends the connection attempt unless it lists the client's version, or the client has processed another packet from the server, a Retry or an Initial, or it does not answer the client's first Initial packets: its destination identifier is the client's source, and its source identifier the client's original destination ([RFC 9000 §6.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-6.2), [§17.2.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2.1)).
@@ -598,27 +681,46 @@ impl<S: QuicSession> Connection<S> {
         first_octet & 0x40 != 0 || self.local_parameters.grease_quic_bit
     }
 
-    /// Opens and processes a packet that `located` found.
-    fn receive_packet(
+    /// Opens a packet that `located` found, in place, returning where its frames lie in it, or `None` if it does not open.
+    fn open_packet(
         &mut self,
         located: &Located,
         packet: &mut [u8],
-        time: Duration,
-    ) -> Result<(), Stop> {
+    ) -> Result<Option<OpenedPacket>, Stop> {
         let level = located.level;
-        let space = index(level);
-        let largest = self.spaces[space].received.largest();
+        let largest = self.spaces[index(level)].received.largest();
+        let start = packet.as_ptr() as usize;
         let opened = match self
             .crypto
             .open(level, largest, located.packet_number_offset, packet)
         {
             Ok(opened) => opened,
             Err(OpenError::Close(code)) => return Err(code.into()),
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(None),
         };
+        let from = opened.plaintext.as_ptr() as usize - start;
+        Ok(Some(OpenedPacket {
+            first_octet: opened.header.first_octet(),
+            packet_number: opened.header.packet_number(),
+            key_phase_started: opened.key_phase_started,
+            plaintext: (from, from + opened.plaintext.len()),
+        }))
+    }
+
+    /// Processes a packet that `located` found and that opened, whose frames are `plaintext`, within `datagram` if it is shared: a 1-RTT packet's.
+    fn process_packet(
+        &mut self,
+        located: &Located,
+        opened: &OpenedPacket,
+        plaintext: &[u8],
+        datagram: Option<&SharedBuffer>,
+        time: Duration,
+    ) -> Result<(), Stop> {
+        let level = located.level;
+        let space = index(level);
         // Reserved bits are zero once the protection is removed (§17.2, §17.3.1).
         let reserved = if level == Level::OneRtt { 0x18 } else { 0x0c };
-        if opened.header.first_octet() & reserved != 0 {
+        if opened.first_octet & reserved != 0 {
             return Err(TransportErrorCode::PROTOCOL_VIOLATION.into());
         }
         if opened.key_phase_started {
@@ -629,7 +731,7 @@ impl<S: QuicSession> Connection<S> {
             self.address_validated = true;
             self.release_discarded();
         }
-        let number = opened.header.packet_number();
+        let number = opened.packet_number;
         if self.spaces[space].received.is_duplicate(number) {
             return Ok(());
         }
@@ -647,7 +749,7 @@ impl<S: QuicSession> Connection<S> {
         let mut ack_eliciting = false;
         let mut crypto = false;
         let mut empty = true;
-        let mut frames = Frames::new(opened.plaintext);
+        let mut frames = Frames::new(plaintext);
         loop {
             // The type as it was sent, for the CONNECTION_CLOSE an error sends (§19.19).
             let remaining = frames.remaining();
@@ -668,14 +770,25 @@ impl<S: QuicSession> Connection<S> {
             }
             ack_eliciting |= frame.is_ack_eliciting();
             crypto |= matches!(frame, Frame::Crypto { .. });
-            self.receive_frame(level, frame)
-                .map_err(|stop| match stop {
-                    Stop::Error { code, .. } => Stop::Error {
-                        code,
-                        frame_type: frame_type(),
-                    },
-                    drain => drain,
-                })?;
+            let taken = match frame {
+                Frame::Stream(stream) => {
+                    let datagram = datagram.expect("STREAM frames come only in 1-RTT packets, since 0-RTT is not offered, whose datagrams are shared");
+                    match self.streams.receive_stream(&stream, datagram) {
+                        Ok(()) => Ok(()),
+                        Err(Refused::Close(code)) => Err(Stop::from(code)),
+                        // Its data would need more pieces than the connection keeps: the peer sends it again (§21.7).
+                        Err(Refused::Drop) => return Ok(()),
+                    }
+                }
+                frame => self.receive_frame(level, frame),
+            };
+            taken.map_err(|stop| match stop {
+                Stop::Error { code, .. } => Stop::Error {
+                    code,
+                    frame_type: frame_type(),
+                },
+                drain => drain,
+            })?;
         }
         // A packet without frames is not valid (§12.4).
         if empty {
@@ -740,13 +853,23 @@ impl<S: QuicSession> Connection<S> {
                 self.crypto.confirm_handshake();
                 self.release_discarded();
             }
-            Frame::Stream(stream) => return Err(error(self.stream_error(stream.stream_id))),
-            Frame::ResetStream { stream_id, .. }
-            | Frame::StopSending { stream_id, .. }
-            | Frame::MaxStreamData { stream_id, .. }
-            | Frame::StreamDataBlocked { stream_id, .. } => {
-                return Err(error(self.stream_error(stream_id)));
-            }
+            Frame::Stream(_) => unreachable!("the packet's loop takes STREAM frames"),
+            Frame::ResetStream {
+                stream_id,
+                error_code,
+                final_size,
+            } => self
+                .streams
+                .receive_reset(StreamId::of_frame(stream_id), error_code, final_size)
+                .map_err(error)?,
+            Frame::StreamDataBlocked { stream_id, .. } => self
+                .streams
+                .receive_data_blocked(StreamId::of_frame(stream_id))
+                .map_err(error)?,
+            Frame::StopSending { stream_id, .. } | Frame::MaxStreamData { stream_id, .. } => self
+                .streams
+                .receive_for_sending(StreamId::of_frame(stream_id))
+                .map_err(error)?,
             // A peer whose identifier is empty may not issue more (§19.15).
             Frame::NewConnectionId { .. } if self.remote_id.is_empty() => {
                 return Err(error(TransportErrorCode::PROTOCOL_VIOLATION));
@@ -768,16 +891,6 @@ impl<S: QuicSession> Connection<S> {
             Frame::Datagram { .. } => return Err(error(TransportErrorCode::PROTOCOL_VIOLATION)),
         }
         Ok(())
-    }
-
-    /// The error for a frame of stream `stream_id`, since no stream exists: beyond the limit of zero for a stream the peer opens, and not yet opened for one this endpoint opens (§19.8).
-    fn stream_error(&self, stream_id: u64) -> TransportErrorCode {
-        let local = (stream_id & 1 == 0) == (self.role == Role::Client);
-        if local {
-            TransportErrorCode::STREAM_STATE_ERROR
-        } else {
-            TransportErrorCode::STREAM_LIMIT_ERROR
-        }
     }
 
     /// Takes the handshake data the session has to send, into the buffer of the level it belongs to, until it has none.
@@ -1059,6 +1172,10 @@ impl<S: QuicSession> Connection<S> {
             if built.path_response {
                 self.path_response = None;
             }
+            if built.data_limit || built.stream_limit_count != 0 {
+                self.streams
+                    .on_credit_sent(built.data_limit, built.stream_limit_count);
+            }
             if built.ack_eliciting && self.idle_restart_on_send {
                 self.idle_start = time;
                 self.idle_restart_on_send = false;
@@ -1104,7 +1221,8 @@ impl<S: QuicSession> Connection<S> {
         let handshake_done = one_rtt && self.handshake_done_pending;
         let path_response = one_rtt && self.path_response.is_some();
         let ping = one_rtt && self.ping_pending;
-        let eliciting = crypto_pending || handshake_done || path_response || ping;
+        let credit = one_rtt && self.streams.has_credit_to_send();
+        let eliciting = crypto_pending || handshake_done || path_response || ping || credit;
         if !(closing || ack_due || eliciting) {
             return None;
         }
@@ -1160,6 +1278,8 @@ impl<S: QuicSession> Connection<S> {
             handshake_done: false,
             ping: false,
             path_response: false,
+            data_limit: false,
+            stream_limit_count: 0,
             ack_eliciting: false,
         };
         if let Phase::Closing { close, .. } = &self.phase {
@@ -1214,6 +1334,30 @@ impl<S: QuicSession> Connection<S> {
             at += size;
             built.path_response = true;
             built.ack_eliciting = true;
+        }
+        if credit {
+            if let Some(maximum) = self.streams.data_limit_to_send()
+                && let Some(size) =
+                    (Frame::MaxData { maximum }).encode(&mut output[at..payload_limit])
+            {
+                at += size;
+                built.data_limit = true;
+                built.ack_eliciting = true;
+            }
+            for (stream, maximum) in self.streams.stream_limits_to_send() {
+                if let Some(maximum) = maximum {
+                    let frame = Frame::MaxStreamData {
+                        stream_id: stream.value(),
+                        maximum,
+                    };
+                    let Some(size) = frame.encode(&mut output[at..payload_limit]) else {
+                        break;
+                    };
+                    at += size;
+                    built.ack_eliciting = true;
+                }
+                built.stream_limit_count += 1;
+            }
         }
         // Any other ack-eliciting frame does what a PING frame does.
         if ping
@@ -1278,14 +1422,10 @@ fn encode_parameters<'o>(
     parameters: &TransportParameters,
     output: &'o mut [u8],
 ) -> io::Result<&'o [u8]> {
-    // Streams, DATAGRAM frames and migrating to a preferred address are not yet carried, so none may be advertised.
-    if parameters.initial_max_streams_bidi != 0
-        || parameters.initial_max_streams_uni != 0
-        || parameters.max_datagram_frame_size.is_some()
-        || parameters.preferred_address.is_some()
-    {
+    // DATAGRAM frames and migrating to a preferred address are not yet carried, so neither may be advertised.
+    if parameters.max_datagram_frame_size.is_some() || parameters.preferred_address.is_some() {
         return Err(invalid(
-            "streams, DATAGRAM frames or a preferred address, which are not yet carried",
+            "DATAGRAM frames or a preferred address, which are not yet carried",
         ));
     }
     let size = parameters

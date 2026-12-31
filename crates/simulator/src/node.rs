@@ -5,10 +5,12 @@
 
 use crate::random::Random;
 use crate::simulation::Node;
+use base_buffer::{BufferList, OwnedBuffer, SlotPool};
 use base_endpoint::tls::{Acceptor, Connector};
 use base_quic::connection::{Connection, DATAGRAM_SIZE, State};
 use base_quic::endpoint::{AddressValidation, Endpoint, Handle, Received, Timestamp};
 use base_quic::retry::RetryTokens;
+use base_quic::stream::{ReadError, StreamId};
 use base_quic::tls::QuicConnection;
 use base_quic::transport_parameters::TransportParameters;
 use base_quic::wire::{
@@ -17,7 +19,7 @@ use base_quic::wire::{
 };
 use bytes::BytesMut;
 use quinn_proto::{ConnectionHandle, DatagramEvent, EndpointConfig, Event, TimeSource};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,6 +41,7 @@ pub struct Client {
     pub connection: BaseConnection,
     connector: Connector,
     server: SocketAddr,
+    pool: SlotPool,
 }
 
 impl Client {
@@ -68,8 +71,29 @@ impl Client {
             connection,
             connector,
             server,
+            pool: receive_pool(),
         })
     }
+}
+
+/// The slots of a node's pool that its datagrams are received into, as a pooled reader's.
+pub const RECEIVE_SLOT_COUNT: usize = 64;
+
+/// The size of each, the maximum UDP payload the driver's reader will take at first.
+pub const RECEIVE_SLOT_SIZE: usize = 2048;
+
+fn receive_pool() -> SlotPool {
+    SlotPool::new(RECEIVE_SLOT_COUNT, RECEIVE_SLOT_SIZE).expect("a pool of 64 slots of 2 KiB")
+}
+
+/// `datagram` received into a slot of `pool`, as the kernel copies it into a pooled reader's, or into a buffer of its own when the application holds every slot, as a driver that grows its pool would.
+fn received(pool: &SlotPool, datagram: &[u8]) -> OwnedBuffer {
+    let Some(mut buffer) = pool.try_acquire() else {
+        return OwnedBuffer::from(datagram.to_vec());
+    };
+    buffer.truncate(datagram.len());
+    buffer.data_mut().copy_from_slice(datagram);
+    buffer
 }
 
 /// An identifier of [`CLIENT_ID_SIZE`] bytes from `random`.
@@ -86,7 +110,8 @@ impl Node for Client {
             .receive_retry(&self.connector, datagram)
             .expect("rustls over aws-lc-rs computes Retry tags and Initial keys");
         if !retried {
-            self.connection.receive(datagram, time);
+            self.connection
+                .receive(received(&self.pool, datagram), time);
         }
     }
 
@@ -109,6 +134,52 @@ struct Accepted {
     handle: Handle,
     connection: Box<BaseConnection>,
     address: SocketAddr,
+    /// Its place among the connections the server accepted, from 0.
+    serial: usize,
+}
+
+/// What an application reading a stream as soon as it could saw of it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StreamRecord {
+    /// The bytes read.
+    pub size: u64,
+    /// Their FNV-1a hash, in order.
+    pub hash: u64,
+    /// Whether it read the stream's end.
+    pub fin: bool,
+    /// The application error code the peer reset it with, if it read a reset.
+    pub reset: Option<u64>,
+}
+
+impl Default for StreamRecord {
+    fn default() -> Self {
+        Self {
+            size: 0,
+            hash: FNV_OFFSET_BASIS,
+            fin: false,
+            reset: None,
+        }
+    }
+}
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+impl StreamRecord {
+    /// The record of a stream that carried `bytes` and ended.
+    pub fn of(bytes: &[u8]) -> Self {
+        let mut record = Self::default();
+        record.add(bytes);
+        record.fin = true;
+        record
+    }
+
+    fn add(&mut self, bytes: &[u8]) {
+        self.size += bytes.len() as u64;
+        for &byte in bytes {
+            self.hash = (self.hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+        }
+    }
 }
 
 /// A server of base-quic's: its endpoint and the connections it accepted.
@@ -129,6 +200,11 @@ pub struct Server {
     next: usize,
     /// The datagrams the endpoint dropped.
     pub dropped_count: u64,
+    pool: SlotPool,
+    /// What the server read of each stream, by the connection's place among those it accepted, and the stream.
+    pub read: BTreeMap<(usize, StreamId), StreamRecord>,
+    reader: BufferList,
+    accepted_count: usize,
 }
 
 impl Server {
@@ -169,6 +245,10 @@ impl Server {
             system_start,
             next: 0,
             dropped_count: 0,
+            pool: receive_pool(),
+            read: BTreeMap::new(),
+            reader: BufferList::new(),
+            accepted_count: 0,
         })
     }
 
@@ -201,14 +281,40 @@ impl Server {
             }
         }
     }
+
+    /// Reads every stream with something to read, as an application that reads as soon as it can, which gives the peers their windows back before the connections send.
+    fn read_streams(&mut self) {
+        for accepted in self.connections.iter_mut().flatten() {
+            while let Some(stream) = accepted.connection.readable() {
+                let record = self.read.entry((accepted.serial, stream)).or_default();
+                match accepted
+                    .connection
+                    .read(stream, &mut self.reader, usize::MAX)
+                {
+                    Ok(read) => {
+                        for segment in self.reader.segments() {
+                            record.add(segment);
+                        }
+                        record.fin = read.fin;
+                    }
+                    Err(ReadError::Reset(code)) => record.reset = Some(code),
+                    Err(ReadError::Unknown) => {
+                        unreachable!("a stream the connection gives as readable is one it reads")
+                    }
+                }
+                self.reader.clear();
+            }
+        }
+    }
 }
 
 impl Node for Server {
     fn receive(&mut self, from: SocketAddr, datagram: &mut [u8], time: Duration) {
         let timestamp = self.timestamp(time);
+        let mut datagram = received(&self.pool, datagram);
         match self
             .endpoint
-            .receive(datagram, from, timestamp, &mut self.output)
+            .receive(datagram.data_mut(), from, timestamp, &mut self.output)
         {
             Received::Connection(handle) => {
                 let accepted = self.connections[handle.index()].as_mut().expect(
@@ -225,7 +331,9 @@ impl Node for Server {
                     handle,
                     connection,
                     address: from,
+                    serial: self.accepted_count,
                 });
+                self.accepted_count += 1;
             }
             Received::Answer(range) => {
                 let mut answer = self.free.pop().unwrap_or_default();
@@ -244,6 +352,7 @@ impl Node for Server {
             self.free.push(answer);
             return Some((to, size));
         }
+        self.read_streams();
         let count = self.connections.len();
         for offset in 0..count {
             let index = (self.next + offset) % count;
@@ -283,9 +392,69 @@ pub struct QuinnConnection {
     /// Every event it gave, in order.
     pub events: Vec<Event>,
     handle: ConnectionHandle,
+    /// Data to send on the streams it opened, written as fast as quinn's windows let it.
+    outgoing: Vec<Outgoing>,
+}
+
+/// Data for quinn to send on a stream, of which it took `written` bytes, ending the stream once all are written.
+struct Outgoing {
+    stream: quinn_proto::StreamId,
+    data: Vec<u8>,
+    written: usize,
 }
 
 impl QuinnConnection {
+    /// Opens a stream, bidirectional or not, to send `data` on and end; `None` if the peer allows no more.
+    pub fn send_on(&mut self, bidirectional: bool, data: Vec<u8>) -> Option<quinn_proto::StreamId> {
+        let direction = if bidirectional {
+            quinn_proto::Dir::Bi
+        } else {
+            quinn_proto::Dir::Uni
+        };
+        let stream = self.connection.streams().open(direction)?;
+        self.outgoing.push(Outgoing {
+            stream,
+            data,
+            written: 0,
+        });
+        Some(stream)
+    }
+
+    /// Resets `stream`, one it opened, with application error code `code`, sending none of its data that quinn has not taken.
+    pub fn reset(&mut self, stream: quinn_proto::StreamId, code: u32) {
+        self.outgoing.retain(|outgoing| outgoing.stream != stream);
+        self.connection
+            .send_stream(stream)
+            .reset(quinn_proto::VarInt::from_u32(code))
+            .expect("a stream quinn opened, not yet reset");
+    }
+
+    /// Whether quinn took every byte to send, and every end.
+    pub fn has_written_everything(&self) -> bool {
+        self.outgoing.is_empty()
+    }
+
+    /// Gives quinn what it will take of the data to send, ending the streams that are done.
+    fn write(&mut self) {
+        self.outgoing.retain_mut(|outgoing| {
+            let mut stream = self.connection.send_stream(outgoing.stream);
+            while outgoing.written < outgoing.data.len() {
+                match stream.write(&outgoing.data[outgoing.written..]) {
+                    Ok(size) => outgoing.written += size,
+                    Err(error) => {
+                        // A stream quinn opened, neither stopped nor reset, waits only for the peer's window.
+                        assert_eq!(error, quinn_proto::WriteError::Blocked);
+                        return true;
+                    }
+                }
+            }
+            stream
+                .finish()
+                .expect("a stream quinn opened, not yet finished");
+            false
+        });
+    }
+
     /// Whether it gave [`Event::Connected`].
     pub fn is_connected(&self) -> bool {
         self.events
@@ -423,6 +592,7 @@ impl Quinn {
             connection,
             events: Vec::new(),
             handle,
+            outgoing: Vec::new(),
         });
     }
 
@@ -514,6 +684,9 @@ impl Node for Quinn {
         }
         let now = self.instant(time);
         self.poll();
+        for connection in &mut self.connections {
+            connection.write();
+        }
         let count = self.connections.len();
         for offset in 0..count {
             let index = (self.next + offset) % count;

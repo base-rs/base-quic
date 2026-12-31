@@ -9,6 +9,8 @@ description = "A deterministic simulation of base-quic's connections and quinn-p
 
 [dependencies]
 base-quic = { path = "../.." }
+# The pool each node's datagrams are received into, as a driver's reader's.
+base-buffer = "0.5.3"
 # The rustls provider over aws-lc-rs, for base-quic's peers; this crate is never published, so it may name one.
 base-endpoint = { workspace = true, features = ["rustls", "aws-lc-rs"] }
 # quinn's sans-I/O endpoint, the other implementation peers run; rustls and bytes for its configuration and datagrams. Name no other crypto provider feature of rustls, since with two in one build its configuration builders panic.
