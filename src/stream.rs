@@ -23,7 +23,7 @@ pub const COPIED_SIZE_LIMIT: usize = 1024;
 /// The pieces of out-of-order data a connection keeps at most, beyond one for every [`PIECE_WINDOW_SIZE`] bytes of its window.
 pub const PIECE_COUNT_LOWER_LIMIT: usize = 256;
 
-/// The bytes of a connection's window for each further piece of out-of-order data it keeps: a piece costs about 150 bytes at most among others in its stream's map, its entry and, for one of fewer than 512 bytes, which [`SharedBuffer::keep`] copies, the block of its own, which keeps such pieces below a third of the window. A stream's map also keeps a node of about 630 bytes from its first piece until the stream is reset, so pieces spread one to a stream cost about 800 bytes each. Full-sized packets need a piece for every 1,150 bytes or so.
+/// The bytes of a connection's window for each further piece of out-of-order data it keeps: a piece costs about 150 bytes at most among others in its stream's map, its entry and, for one of fewer than 512 bytes, which [`SharedBuffer::keep`] copies, the block of its own, which keeps such pieces below a third of the window. A stream's map also keeps a node of about 630 bytes from its first piece for the stream's life, unless it is reset before its end is read, so pieces spread one to a stream cost about 800 bytes each. Full-sized packets need a piece for every 1,150 bytes or so.
 pub const PIECE_WINDOW_SIZE: u64 = 512;
 
 /// A stream's identifier ([§2.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-2.1)): its two low bits are its initiator, 0 for the client, and its direction, 0 for bidirectional; the rest, its sequence among the streams of its initiator and direction.
