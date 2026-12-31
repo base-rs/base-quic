@@ -49,8 +49,8 @@ jobs:
         run: cargo doc --workspace --all-features --no-deps --locked
       - name: Require that the published crates depend on no TLS implementation
         run: |
-          # Normal and build dependencies only, with every feature and for every target, so that no optional or platform-specific dependency escapes. TLS is reached through base-endpoint's provider-neutral traits, so that the implementation can be replaced without breaking applications.
-          packages=$(cargo tree --locked --workspace --exclude base-quic-bake --all-features --target all -e normal,build --prefix none --format '{p}')
+          # Normal and build dependencies only, with every feature and for every target, so that no optional or platform-specific dependency escapes. TLS is reached through base-endpoint's provider-neutral traits, so that the implementation can be replaced without breaking applications. The simulator, never published, names rustls for its peers, as the published crates' tests do.
+          packages=$(cargo tree --locked --workspace --exclude base-quic-bake --exclude base-quic-simulator --all-features --target all -e normal,build --prefix none --format '{p}')
           if grep -E '^(rustls|ring|aws-lc-rs|aws-lc-sys|openssl|native-tls) v' <<<"$packages" | sed 's/ (\*)$//' | sort -u | grep .; then
             echo "A published crate depends on the TLS implementations above." >&2
             exit 1
