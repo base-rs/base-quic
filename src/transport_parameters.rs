@@ -79,8 +79,10 @@ pub struct TransportParameters {
     /// The initial data limit of unidirectional streams the peer opens, in bytes.
     pub initial_max_stream_data_uni: u64,
     /// The count of bidirectional streams the peer may open, at most 2^60.
+    ///
+    /// A connection keeps about 350 bytes for each stream the peer opens, and a frame for a stream opens those before it of its kind, so one frame can have it keep this many times that ([RFC 9000 §3.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-3.2)). Streams are not yet freed when they end, and the limit not raised, so this is also the most the peer opens over the connection's life.
     pub initial_max_streams_bidi: u64,
-    /// The count of unidirectional streams the peer may open, at most 2^60.
+    /// The count of unidirectional streams the peer may open, at most 2^60, which costs memory as [`initial_max_streams_bidi`](Self::initial_max_streams_bidi) does.
     pub initial_max_streams_uni: u64,
     /// The exponent that scales ACK delays, at most 20.
     pub ack_delay_exponent: u8,

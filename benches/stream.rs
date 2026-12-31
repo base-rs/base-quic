@@ -6,6 +6,7 @@
 //! - `connection`: a server's connection receives the 1-RTT packets a quinn client wrote, each carrying a chunk of about 1,150 bytes of one unidirectional stream; after each, the application reads what is readable into a list, which it then drops, and the connection writes what it has to send: its ACKs and limits.
 //! - `quinn`: a quinn server does the same with the same kind of packets, from a quinn client of the same configuration, reading through quinn's chunks.
 //! - `streams`, `streams-out-of-order` and `streams-small`: [`Streams`] alone takes STREAM frames of 1,150 bytes in order, of 1,150 bytes with each pair swapped, and of 100 bytes in order, and the application reads them, sending each limit as it is queued: what the connection adds is the difference.
+//! - `streams-scattered`: the same with frames of 1,150 bytes in each run of 256 taken in the order of their indices' bits reversed, so that up to 255 pieces wait, and each lands among them rather than after them.
 //!
 //! Every case receives each datagram as its driver would: base-quic's into a pool's slot, as the kernel copies it into a pooled reader's, and quinn's into a `BytesMut` of its own, as quinn's endpoint driver does. The quinn clients write before the timing starts, with windows far larger than what they send, so that nothing waits for the receiver; the datagrams the receivers write are dropped. Run with `cargo bench -p base-quic --bench stream -- <case> <iterations> [recorded]` to measure one case on `iterations` chunks of `recorded` written, for example under callgrind or DHAT, which then differ only in the chunks timed; with no arguments every case runs and reports nanoseconds per chunk.
 
@@ -409,11 +410,14 @@ fn main() {
     };
     let data = vec![0x5a; CHUNK_SIZE];
     let mut output = [0; DATAGRAM_SIZE];
-    let (mut in_order, mut out_of_order, mut small) = (streams(), streams(), streams());
-    let mut readers = [(); 4].map(|()| BufferList::new());
-    let [r0, r1, r2, r3] = &mut readers;
+    let (mut in_order, mut out_of_order, mut small, mut scattered) =
+        (streams(), streams(), streams(), streams());
+    let mut readers = [(); 5].map(|()| BufferList::new());
+    let [r0, r1, r2, r3, r4] = &mut readers;
+    // Enough slots for every piece waiting to keep its datagram's.
+    let deep_pool = SlotPool::new(512, 2048).unwrap();
 
-    let cases: [Case; 5] = [
+    let cases: [Case; 6] = [
         ("connection", iterations, &mut |iteration| {
             let connection = ours.connection.as_mut().unwrap();
             connection.receive(
@@ -448,6 +452,10 @@ fn main() {
         }),
         ("streams-small", iterations, &mut |iteration| {
             chunk(&mut small, &pool, &data, iteration, SMALL_CHUNK_SIZE, r3);
+        }),
+        ("streams-scattered", iterations, &mut |iteration| {
+            let index = iteration & !0xff | u64::from((iteration as u8).reverse_bits());
+            chunk(&mut scattered, &deep_pool, &data, index, CHUNK_SIZE, r4);
         }),
     ];
     for (name, count, operation) in cases {

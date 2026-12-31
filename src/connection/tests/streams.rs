@@ -354,9 +354,9 @@ fn frames_for_the_clients_streams_are_taken() {
 #[test]
 fn a_packet_whose_data_needs_too_many_pieces_is_dropped_unacknowledged() {
     let (mut client, mut server, time) = established_streaming();
-    // 6,000 bytes of window keep 256 + 23 pieces: one-byte frames two bytes apart, after a gap at the start.
+    // 6,000 bytes of window keep 256 + 11 pieces: one-byte frames two bytes apart, after a gap at the start.
     let limit = PIECE_COUNT_LOWER_LIMIT as u64 + 6000 / PIECE_WINDOW_SIZE;
-    assert_eq!(limit, 279);
+    assert_eq!(limit, 267);
     let frames: Vec<u8> = (0..150)
         .flat_map(|index| stream_frame(0, 2 + 2 * index, 1, false))
         .collect();
@@ -379,4 +379,110 @@ fn a_packet_whose_data_needs_too_many_pieces_is_dropped_unacknowledged() {
         time,
     );
     assert_eq!(read_all(&mut server, 0, 0).size, 2 + 1);
+}
+
+#[test]
+fn the_frames_after_one_whose_data_needs_too_many_pieces_are_taken() {
+    let (mut client, mut server, time) = established_streaming();
+    let limit = PIECE_COUNT_LOWER_LIMIT as u64 + 6000 / PIECE_WINDOW_SIZE;
+    for indices in [0..150, 150..limit] {
+        let frames: Vec<u8> = indices
+            .flat_map(|index| stream_frame(0, 2 + 2 * index, 1, false))
+            .collect();
+        inject(&mut client, &mut server, Level::OneRtt, &frames, time);
+    }
+    // A frame that needs one more piece, and then one that fills the gap at the start: the packet is not acknowledged, but the second frame is taken.
+    let mut frames = stream_frame(0, 2 + 2 * limit, 1, false);
+    frames.extend(stream_frame(0, 0, 2, false));
+    let next = client.spaces[2].next;
+    let later = time + Duration::from_millis(10);
+    inject(&mut client, &mut server, Level::OneRtt, &frames, later);
+    assert_eq!(server.error(), None);
+    assert!(
+        !server.spaces[2]
+            .received
+            .is_duplicate(PacketNumber::new(next).unwrap())
+    );
+    assert_eq!(server.idle_start, time);
+    assert_eq!(read_all(&mut server, 0, 0).size, 2 + 1);
+}
+
+/// The level of each packet in `datagram`, which `receiver` opens, and whether it carries a MAX_DATA or MAX_STREAM_DATA frame; `receiver` processes those before a 1-RTT packet, whose keys may need the handshake data they carry.
+fn credit_by_level(receiver: &mut Peer, mut datagram: Vec<u8>) -> Vec<(Level, bool)> {
+    let size = datagram.len();
+    let mut packets = Vec::new();
+    let mut start = 0;
+    while start < size {
+        let located = receiver.locate(&datagram[start..], size).unwrap();
+        let end = start + located.size;
+        let Ok(Some(opened)) = receiver.open_packet(&located, &mut datagram[start..end]) else {
+            panic!("a packet of the peer's opens");
+        };
+        let plaintext = &datagram[start + opened.plaintext.0..start + opened.plaintext.1];
+        let credit = Frames::new(plaintext).any(|frame| {
+            matches!(
+                frame.unwrap(),
+                Frame::MaxData { .. } | Frame::MaxStreamData { .. }
+            )
+        });
+        packets.push((located.level, credit));
+        if located.level != Level::OneRtt {
+            let processed = receiver.process_packet(
+                located.level,
+                located.source.as_ref(),
+                &opened,
+                plaintext,
+                None,
+                TIME,
+            );
+            assert!(processed.is_ok());
+        }
+        start = end;
+    }
+    packets
+}
+
+#[test]
+fn credit_given_before_the_handshake_is_confirmed_goes_in_a_1rtt_packet() {
+    let (connector, acceptor) = providers();
+    let parameters = TransportParameters {
+        initial_max_data: 10_000,
+        initial_max_stream_data_uni: 2000,
+        initial_max_streams_uni: 1,
+        ..TransportParameters::default()
+    };
+    let (mut client, mut server) = start(
+        &connector,
+        &acceptor,
+        &parameters,
+        &TransportParameters::default(),
+    );
+    for datagram in flush(&mut server, TIME) {
+        client.receive(owned(&datagram), TIME);
+    }
+    assert!(!client.is_handshake_confirmed());
+    // Data the server sends before the handshake is confirmed, on the first unidirectional stream it opens, of which the client reads more than half the window: the client still has Handshake keys, and sends its Finished.
+    inject(
+        &mut server,
+        &mut client,
+        Level::OneRtt,
+        &stream_frame(3, 0, 1100, false),
+        TIME,
+    );
+    assert_eq!(read_all(&mut client, 3, 0).size, 1100);
+    assert!(client.streams.has_credit_to_send());
+    let packets: Vec<_> = flush(&mut client, TIME)
+        .into_iter()
+        .flat_map(|datagram| credit_by_level(&mut server, datagram))
+        .collect();
+    assert!(packets.iter().any(|&(level, _)| level == Level::Handshake));
+    assert_eq!(
+        packets
+            .iter()
+            .filter(|&&(_, credit)| credit)
+            .map(|&(level, _)| level)
+            .collect::<Vec<_>>(),
+        [Level::OneRtt]
+    );
+    assert!(!client.streams.has_credit_to_send());
 }

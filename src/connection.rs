@@ -464,33 +464,9 @@ impl<S: QuicSession> Connection<S> {
     }
 
     /// Takes a datagram from the peer, opening its packets in place. The data of its STREAM frames is kept as windows of it, or copied when small ([`stream`](crate::stream)).
+    ///
+    /// A 1-RTT packet, which is a datagram's last since its header has no length, is processed from the datagram shared, so that its streams can keep windows of it.
     pub fn receive(&mut self, mut datagram: OwnedBuffer, time: Duration) {
-        let Some((located, opened)) = self.receive_packets(datagram.data_mut(), time) else {
-            return;
-        };
-        let datagram = datagram.share();
-        let plaintext = &datagram[opened.plaintext.0..opened.plaintext.1];
-        if let Err(stop) = self.process_packet(&located, &opened, plaintext, Some(&datagram), time)
-        {
-            self.stop(stop, time);
-        }
-    }
-
-    /// Takes the datagram a server's connection was accepted from, as [`receive`](Self::receive) does.
-    pub(crate) fn receive_first(&mut self, datagram: &mut [u8], time: Duration) {
-        if self.receive_packets(datagram, time).is_some() {
-            unreachable!(
-                "a server opens no 1-RTT packet until its handshake is confirmed, by the client's Finished, after the client's first datagram"
-            );
-        }
-    }
-
-    /// Processes the datagram's packets but a 1-RTT packet, which is its last, since its header has no length: that one is opened in place and returned, for the caller to process from the datagram shared.
-    fn receive_packets(
-        &mut self,
-        datagram: &mut [u8],
-        time: Duration,
-    ) -> Option<(Located, OpenedPacket)> {
         self.check_idle(time);
         let size = datagram.len();
         self.received_size = self.received_size.saturating_add(size as u64);
@@ -501,23 +477,26 @@ impl<S: QuicSession> Connection<S> {
                 if received_count.is_power_of_two() {
                     self.close_pending = true;
                 }
-                return None;
+                return;
             }
-            Phase::Draining { .. } | Phase::Closed => return None,
+            Phase::Draining { .. } | Phase::Closed => return,
         }
         if self.role == Role::Client
-            && let Ok(Header::Long(header)) = Header::parse(datagram, |_| None)
+            && let Ok(Header::Long(header)) = Header::parse(datagram.data_mut(), |_| None)
             && header.version() == Version::NEGOTIATION
         {
             self.receive_version_negotiation(header);
-            return None;
+            return;
         }
         let mut start = 0;
         while start < size {
-            let located = self.locate(&datagram[start..], size)?;
+            let Some(located) = self.locate(&datagram.data_mut()[start..], size) else {
+                return;
+            };
             let end = start + located.size;
             if !located.drop {
-                let opened = match self.open_packet(&located, &mut datagram[start..end]) {
+                let opened = match self.open_packet(&located, &mut datagram.data_mut()[start..end])
+                {
                     Ok(Some(opened)) => opened,
                     Ok(None) => {
                         start = end;
@@ -525,7 +504,7 @@ impl<S: QuicSession> Connection<S> {
                     }
                     Err(stop) => {
                         self.stop(stop, time);
-                        return None;
+                        return;
                     }
                 };
                 let (from, to) = (start + opened.plaintext.0, start + opened.plaintext.1);
@@ -534,18 +513,33 @@ impl<S: QuicSession> Connection<S> {
                     ..opened
                 };
                 if located.level == Level::OneRtt {
-                    return Some((located, opened));
+                    let datagram = datagram.share();
+                    if let Err(stop) = self.process_packet(
+                        Level::OneRtt,
+                        None,
+                        &opened,
+                        &datagram[from..to],
+                        Some(&datagram),
+                        time,
+                    ) {
+                        self.stop(stop, time);
+                    }
+                    return;
                 }
-                if let Err(stop) =
-                    self.process_packet(&located, &opened, &datagram[from..to], None, time)
-                {
+                if let Err(stop) = self.process_packet(
+                    located.level,
+                    located.source.as_ref(),
+                    &opened,
+                    &datagram.data_mut()[from..to],
+                    None,
+                    time,
+                ) {
                     self.stop(stop, time);
-                    return None;
+                    return;
                 }
             }
             start = end;
         }
-        None
     }
 
     /// Takes a Version Negotiation packet a client received, which ends the connection attempt unless it lists the client's version, or the client has processed another packet from the server, a Retry or an Initial, or it does not answer the client's first Initial packets: its destination identifier is the client's source, and its source identifier the client's original destination ([RFC 9000 §6.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-6.2), [§17.2.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2.1)).
@@ -707,16 +701,16 @@ impl<S: QuicSession> Connection<S> {
         }))
     }
 
-    /// Processes a packet that `located` found and that opened, whose frames are `plaintext`, within `datagram` if it is shared: a 1-RTT packet's.
+    /// Processes a packet at `level` that opened, from `source` if it has a long header, whose frames are `plaintext`, within `datagram` if it is shared: a 1-RTT packet's.
     fn process_packet(
         &mut self,
-        located: &Located,
+        level: Level,
+        source: Option<&ConnectionId>,
         opened: &OpenedPacket,
         plaintext: &[u8],
         datagram: Option<&SharedBuffer>,
         time: Duration,
     ) -> Result<(), Stop> {
-        let level = located.level;
         let space = index(level);
         // Reserved bits are zero once the protection is removed (§17.2, §17.3.1).
         let reserved = if level == Level::OneRtt { 0x18 } else { 0x0c };
@@ -737,9 +731,8 @@ impl<S: QuicSession> Connection<S> {
         }
         if self.role == Role::Client && !self.server_heard {
             self.server_heard = true;
-            self.remote_id = located
-                .source
-                .expect("a long header's identifiers are checked when it is found");
+            self.remote_id =
+                *source.expect("a long header's identifiers are checked when it is found");
         }
         let kind = match level {
             Level::Initial => PacketKind::Initial,
@@ -749,6 +742,8 @@ impl<S: QuicSession> Connection<S> {
         let mut ack_eliciting = false;
         let mut crypto = false;
         let mut empty = true;
+        // Whether a STREAM frame's data needed more pieces than the connection keeps: the packet is then not acknowledged, so that the peer sends it again (§21.7), but its other frames are taken, as are those it sends again.
+        let mut dropped = false;
         let mut frames = Frames::new(plaintext);
         loop {
             // The type as it was sent, for the CONNECTION_CLOSE an error sends (§19.19).
@@ -776,8 +771,10 @@ impl<S: QuicSession> Connection<S> {
                     match self.streams.receive_stream(&stream, datagram) {
                         Ok(()) => Ok(()),
                         Err(Refused::Close(code)) => Err(Stop::from(code)),
-                        // Its data would need more pieces than the connection keeps: the peer sends it again (§21.7).
-                        Err(Refused::Drop) => return Ok(()),
+                        Err(Refused::Drop) => {
+                            dropped = true;
+                            Ok(())
+                        }
                     }
                 }
                 frame => self.receive_frame(level, frame),
@@ -794,11 +791,13 @@ impl<S: QuicSession> Connection<S> {
         if empty {
             return Err(TransportErrorCode::PROTOCOL_VIOLATION.into());
         }
-        self.spaces[space]
-            .received
-            .insert(number, ack_eliciting, time);
-        self.idle_start = time;
-        self.idle_restart_on_send = true;
+        if !dropped {
+            self.spaces[space]
+                .received
+                .insert(number, ack_eliciting, time);
+            self.idle_start = time;
+            self.idle_restart_on_send = true;
+        }
         // Only handshake data read gives the session something to write, or the peer's parameters.
         if crypto {
             self.write_handshake()?;

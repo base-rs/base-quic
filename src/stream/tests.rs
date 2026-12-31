@@ -373,6 +373,9 @@ fn reading_past_half_a_window_gives_more_once_sent() {
     assert_eq!(streams.data_limit_to_send(), None);
     let limits: Vec<_> = streams.stream_limits_to_send().collect();
     assert_eq!(limits, [(id(CLIENT_BIDI), Some(6001))]);
+    // The connection's limit, with none to send, does not move when a packet is said to carry it.
+    streams.on_credit_sent(true, 0);
+    assert_eq!(streams.data_limit, 10_000);
     // The peer may not use a limit not yet sent.
     assert_eq!(
         receive(&mut streams, CLIENT_BIDI, 2001, 2000, false),
@@ -548,7 +551,7 @@ fn a_reset_of_a_stream_read_to_its_end_changes_nothing() {
     );
 }
 
-/// Streams that keep at most 256 pieces out of order, the least, with a connection window too small to add any.
+/// Streams that keep 256 pieces out of order, and one more for every 512 bytes of a window of 100,000.
 fn few_pieces() -> Streams {
     Streams::new(
         Role::Client,
@@ -565,7 +568,7 @@ fn few_pieces() -> Streams {
 #[test]
 fn data_that_would_need_more_pieces_than_kept_is_dropped() {
     let mut streams = few_pieces();
-    assert_eq!(streams.piece_count_limit, 256 + 100_000 / 256);
+    assert_eq!(streams.piece_count_limit, 256 + 100_000 / 512);
     let limit = streams.piece_count_limit as u64;
     for index in 0..limit {
         receive(&mut streams, SERVER_BIDI, 2 + 2 * index, 1, false).unwrap();

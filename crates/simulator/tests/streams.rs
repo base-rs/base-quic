@@ -196,12 +196,12 @@ fn every_transfer_completes_when_datagrams_are_reordered() {
 
 #[test]
 fn transfers_end_as_they_may_when_datagrams_are_lost() {
-    // Nothing of the server's is sent again yet, its windows' limits among it: quinn sends its own data again, but waits for a limit that was lost. The seeds are fixed, so which complete is too; recorded, not a criterion.
-    for loss_per_million in [MILLION / 100, MILLION / 20] {
+    // Nothing of the server's is sent again yet, its windows' limits among it: quinn sends its own data again, but waits for a limit that was lost. The seeds are fixed, so which complete is too: the counts are the figures recorded, asserted so that a change to them shows, not criteria.
+    for (loss_per_million, expected) in [(MILLION / 100, 28), (MILLION / 20, 11)] {
         let completed_count = runs(LinkConfiguration {
             loss_per_million,
             ..LinkConfiguration::delayed(Duration::from_millis(10))
         });
-        assert!(completed_count <= 32);
+        assert_eq!(completed_count, expected);
     }
 }

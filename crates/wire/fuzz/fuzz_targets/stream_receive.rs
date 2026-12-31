@@ -13,7 +13,7 @@ use base_quic::stream::{
 };
 use base_quic::transport_parameters::{Role, TransportParameters};
 use libfuzzer_sys::fuzz_target;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 const DATA_WINDOW: u64 = 8000;
 const STREAM_WINDOW: u64 = 3000;
@@ -39,6 +39,8 @@ struct Model {
     /// The bytes that frames the streams took carried, and that any frame did.
     taken: Vec<bool>,
     carried: Vec<bool>,
+    /// Where any frame carried for the stream, before it was reset, started or ended: each piece kept out of order starts at one, since it starts where a frame does, or where another piece ends, which is where a frame does or another piece starts.
+    boundaries: BTreeSet<u64>,
     highest: u64,
     final_size: Option<u64>,
     read_offset: u64,
@@ -58,6 +60,7 @@ impl Model {
         Self {
             taken: vec![false; SIZE],
             carried: vec![false; SIZE],
+            boundaries: BTreeSet::new(),
             highest: 0,
             final_size: None,
             read_offset: 0,
@@ -216,24 +219,23 @@ impl Harness {
         let taken_before = Model::contiguous(&model.taken);
         let carried_before = Model::contiguous(&model.carried);
         model.carried[range.clone()].fill(true);
+        model.boundaries.extend([offset, end]);
         match result {
             Ok(()) => model.taken[range].fill(true),
             Err(Refused::Drop) => {
-                // Dropped only if the pieces kept could be at their limit: each holds at least a byte beyond the data in order.
-                let out_of_order: usize = self
+                // Dropped only once the pieces kept, on streams not reset, which free theirs, are at their limit: each starts at a boundary beyond the data taken in order, which the streams' own data in order reaches at least.
+                let boundary_count: usize = self
                     .models
                     .iter()
+                    .filter(|model| model.reset.is_none())
                     .map(|model| {
-                        let contiguous = Model::contiguous(&model.taken) as usize;
-                        model.carried[contiguous..]
-                            .iter()
-                            .filter(|&&byte| byte)
-                            .count()
+                        let contiguous = Model::contiguous(&model.taken);
+                        model.boundaries.range(contiguous + 1..).count()
                     })
                     .sum();
                 assert!(
-                    out_of_order >= self.piece_count_limit,
-                    "dropped with {out_of_order} bytes out of order"
+                    boundary_count >= self.piece_count_limit,
+                    "dropped with pieces at {boundary_count} boundaries at most"
                 );
             }
             Err(Refused::Close(code)) => panic!("closed with {code:?}, not predicted"),

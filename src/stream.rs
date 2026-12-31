@@ -11,7 +11,7 @@ use crate::TransportErrorCode;
 use crate::frame::StreamFrame;
 use crate::transport_parameters::{Role, TransportParameters};
 use base_buffer::{BufferList, SharedBuffer};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 
 #[cfg(test)]
@@ -23,8 +23,8 @@ pub const COPIED_SIZE_LIMIT: usize = 1024;
 /// The pieces of out-of-order data a connection keeps at most, beyond one for every [`PIECE_WINDOW_SIZE`] bytes of its window.
 pub const PIECE_COUNT_LOWER_LIMIT: usize = 256;
 
-/// The bytes of a connection's window for each further piece of out-of-order data it keeps: a piece's tracking costs about a hundred bytes at most, which keeps it below half of the window.
-pub const PIECE_WINDOW_SIZE: u64 = 256;
+/// The bytes of a connection's window for each further piece of out-of-order data it keeps: a piece costs about 150 bytes at most, its entry in its stream's map and, for one of fewer than 512 bytes, which [`SharedBuffer::keep`] copies, the block of its own, which keeps the pieces below a third of the window. Full-sized packets need a piece for every 1,150 bytes or so.
+pub const PIECE_WINDOW_SIZE: u64 = 512;
 
 /// A stream's identifier ([§2.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-2.1)): its two low bits are its initiator, 0 for the client, and its direction, 0 for bidirectional; the rest, its sequence among the streams of its initiator and direction.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -123,19 +123,6 @@ impl From<TransportErrorCode> for Refused {
     }
 }
 
-/// Data that arrived ahead of the data before it.
-#[derive(Debug)]
-struct Piece {
-    offset: u64,
-    data: SharedBuffer,
-}
-
-impl Piece {
-    fn end(&self) -> u64 {
-        self.offset + self.data.len() as u64
-    }
-}
-
 /// The receiving half of a stream ([§3.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-3.2)).
 #[derive(Debug)]
 struct ReceiveStream {
@@ -143,8 +130,8 @@ struct ReceiveStream {
     ready: BufferList,
     contiguous: u64,
     copied: bool,
-    /// The data received beyond `contiguous`, in order, without overlap, each piece starting after it and holding at least a byte.
-    pending: VecDeque<Piece>,
+    /// The data received beyond `contiguous`, by offset, without overlap, each piece starting after it and holding at least a byte: a map, so that a peer that scatters small pieces costs a logarithm of their count each, not their count.
+    pending: BTreeMap<u64, SharedBuffer>,
     /// The end of the furthest data received, which the connection's window counts.
     highest: u64,
     final_size: Option<u64>,
@@ -166,7 +153,7 @@ impl ReceiveStream {
             ready: BufferList::new(),
             contiguous: 0,
             copied: false,
-            pending: VecDeque::new(),
+            pending: BTreeMap::new(),
             highest: 0,
             final_size: None,
             limit: window,
@@ -224,8 +211,8 @@ impl ReceiveStream {
         if start == self.contiguous && start < end {
             let stop = self
                 .pending
-                .front()
-                .map_or(end, |piece| piece.offset.min(end));
+                .first_key_value()
+                .map_or(end, |(&piece, _)| piece.min(end));
             self.copied |= append(&mut self.ready, datagram, at(start)..at(stop));
             self.contiguous = stop;
             start = stop;
@@ -233,44 +220,38 @@ impl ReceiveStream {
         let mut change = 0;
         let mut complete = true;
         // The rest fills the gaps between the pieces it overlaps.
-        if start < end {
-            let mut index = self.pending.partition_point(|piece| piece.end() <= start);
-            while start < end {
-                match self.pending.get(index) {
-                    Some(piece) if piece.offset <= start => start = piece.end(),
-                    next => {
-                        if change as usize >= piece_count_left {
-                            complete = false;
-                            break;
-                        }
-                        let stop = next.map_or(end, |piece| piece.offset.min(end));
-                        let data = datagram.range(at(start)..at(stop)).keep();
-                        self.pending.insert(
-                            index,
-                            Piece {
-                                offset: start,
-                                data,
-                            },
-                        );
-                        change += 1;
-                        start = stop;
-                    }
-                }
-                index += 1;
+        while start < end {
+            // A piece that holds `start` moves it to the piece's end.
+            if let Some((&piece, data)) = self.pending.range(..=start).next_back()
+                && piece + data.len() as u64 > start
+            {
+                start = piece + data.len() as u64;
+                continue;
             }
+            if change as usize >= piece_count_left {
+                complete = false;
+                break;
+            }
+            let stop = self
+                .pending
+                .range(start..end)
+                .next()
+                .map_or(end, |(&piece, _)| piece);
+            let data = datagram.range(at(start)..at(stop)).keep();
+            self.pending.insert(start, data);
+            change += 1;
+            start = stop;
         }
         // Pieces the data reached follow it to the reader: the data in order stops where the first starts, and each where the next does, if it does.
-        while self
-            .pending
-            .front()
-            .is_some_and(|piece| piece.offset == self.contiguous)
+        while let Some(piece) = self.pending.first_entry()
+            && *piece.key() == self.contiguous
         {
-            let piece = self.pending.pop_front().expect("a piece is waiting");
+            let data = piece.remove();
             change -= 1;
-            self.contiguous = piece.end();
+            self.contiguous += data.len() as u64;
             // A list copies what it is given of at most as many bytes as this one copies of a frame's.
-            self.copied |= piece.data.len() <= COPIED_SIZE_LIMIT;
-            self.ready.give(piece.data);
+            self.copied |= data.len() <= COPIED_SIZE_LIMIT;
+            self.ready.give(data);
         }
         (change, complete)
     }
@@ -359,7 +340,7 @@ impl Streams {
             peer: Peer {
                 role,
                 streams: [VecDeque::new(), VecDeque::new()],
-                // The caller chose them to keep that many streams' state in memory, which a usize counts.
+                // The caller chose them to keep that many streams' state in memory, about 350 bytes each, as the parameters' documentation says, which a usize counts.
                 count_limit: [
                     local.initial_max_streams_bidi,
                     local.initial_max_streams_uni,
@@ -384,6 +365,10 @@ impl Streams {
     }
 
     /// Takes a STREAM frame, whose data lies within `datagram`.
+    ///
+    /// # Panics
+    ///
+    /// If the frame's data does not lie within `datagram`.
     pub fn receive_stream(
         &mut self,
         frame: &StreamFrame<'_>,
@@ -529,9 +514,13 @@ impl Streams {
         })
     }
 
-    /// Takes the sending of the limits a packet carried, from which the peer may use them: the connection's, if `data_limit`, and the first `stream_count` streams' from [`stream_limits_to_send`](Self::stream_limits_to_send), with nothing read since they were given.
+    /// Takes the sending of the limits a packet carried, from which the peer may use them: the connection's, if `data_limit` and one was to send, and the first `stream_count` streams' from [`stream_limits_to_send`](Self::stream_limits_to_send), with nothing read since they were given.
+    ///
+    /// # Panics
+    ///
+    /// If `stream_count` is more than the streams queued.
     pub fn on_credit_sent(&mut self, data_limit: bool, stream_count: usize) {
-        if data_limit {
+        if data_limit && self.data_limit_pending {
             self.data_limit = self.read_size + self.data_window;
             self.data_limit_pending = false;
         }
