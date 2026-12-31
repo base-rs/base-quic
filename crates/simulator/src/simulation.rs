@@ -27,20 +27,41 @@ pub trait Node {
 /// The most steps a simulation takes at one instant before it decides a node is stuck there.
 pub const STEPS_AT_ONCE_LIMIT: usize = 10_000;
 
-/// A simulation that stopped because the clock could not move on: a node kept asking for time at an instant that had come, or datagrams kept arriving at it, as between nodes that answer one another over links without delay.
+/// The most datagrams a node sends in one step before the simulation decides it will never stop.
+pub const DATAGRAMS_AT_ONCE_LIMIT: usize = 10_000;
+
+/// Why a simulation stopped at an instant it could not move on from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Stalled {
-    /// When.
-    pub time: Duration,
-    /// The first node whose deadline stayed due, or `None` if only datagrams kept the clock there.
-    pub node: Option<usize>,
+pub enum Stalled {
+    /// The node's deadline stayed due for [`STEPS_AT_ONCE_LIMIT`] steps.
+    Due {
+        /// When.
+        time: Duration,
+        /// The first node whose deadline stayed due.
+        node: usize,
+    },
+    /// The node sent [`DATAGRAMS_AT_ONCE_LIMIT`] datagrams in one step.
+    Sending {
+        /// When.
+        time: Duration,
+        /// The node.
+        node: usize,
+    },
+    /// Datagrams kept arriving for [`STEPS_AT_ONCE_LIMIT`] steps, as between nodes that answer one another over links without delay.
+    Arriving {
+        /// When.
+        time: Duration,
+    },
 }
 
 impl fmt::Display for Stalled {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.node {
-            Some(node) => write!(formatter, "node {node} stayed due at {:?}", self.time),
-            None => write!(formatter, "datagrams kept arriving at {:?}", self.time),
+        match self {
+            Self::Due { time, node } => write!(formatter, "node {node} stayed due at {time:?}"),
+            Self::Sending { time, node } => {
+                write!(formatter, "node {node} kept sending at {time:?}")
+            }
+            Self::Arriving { time } => write!(formatter, "datagrams kept arriving at {time:?}"),
         }
     }
 }
@@ -76,7 +97,11 @@ impl Simulation {
     ///
     /// # Errors
     ///
-    /// [`Stalled`] if [`STEPS_AT_ONCE_LIMIT`] steps pass at one instant.
+    /// [`Stalled`] if [`STEPS_AT_ONCE_LIMIT`] steps pass at one instant, or a node sends [`DATAGRAMS_AT_ONCE_LIMIT`] datagrams in one step.
+    ///
+    /// # Panics
+    ///
+    /// If there are more nodes than the network has, or a datagram arrives for a node past those given: `nodes` may be the network's first nodes, while the others have nothing to receive.
     pub fn run(
         &mut self,
         nodes: &mut [&mut dyn Node],
@@ -85,9 +110,17 @@ impl Simulation {
         let mut steps_at_once = 0;
         loop {
             for (index, node) in nodes.iter_mut().enumerate() {
+                let mut sent_count = 0;
                 while let Some((to, size)) = node.send(&mut self.output[..], self.time) {
                     self.network
                         .send(index, to, &self.output[..size], self.time);
+                    sent_count += 1;
+                    if sent_count == DATAGRAMS_AT_ONCE_LIMIT {
+                        return Err(Stalled::Sending {
+                            time: self.time,
+                            node: index,
+                        });
+                    }
                 }
             }
             let next = nodes
@@ -101,12 +134,13 @@ impl Simulation {
             if next <= self.time {
                 steps_at_once += 1;
                 if steps_at_once == STEPS_AT_ONCE_LIMIT {
+                    let time = self.time;
                     let node = nodes
                         .iter_mut()
-                        .position(|node| node.deadline().is_some_and(|due| due <= self.time));
-                    return Err(Stalled {
-                        time: self.time,
-                        node,
+                        .position(|node| node.deadline().is_some_and(|due| due <= time));
+                    return Err(match node {
+                        Some(node) => Stalled::Due { time, node },
+                        None => Stalled::Arriving { time },
                     });
                 }
             } else {

@@ -24,7 +24,7 @@ pub struct LinkConfiguration {
     pub reordering_delay: Duration,
     /// The bottleneck's rate, in bytes a second, or `None` for none: a datagram waits for those before it to be sent, and takes its size over the rate to send.
     pub rate: Option<NonZeroU64>,
-    /// The most bytes the bottleneck holds, those waiting and those of the datagram it is sending, which with the rate bounds its queueing delay; a datagram that would exceed it is dropped.
+    /// The most bytes the bottleneck holds, those waiting and those of the datagram it is sending that it has yet to send, which with the rate bounds its queueing delay; a datagram that would exceed it is dropped.
     pub queue_size_limit: usize,
 }
 

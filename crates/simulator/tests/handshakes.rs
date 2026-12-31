@@ -174,18 +174,20 @@ fn clients_share_a_quinn_server_whose_datagrams_are_duplicated() {
     );
     // Each end takes the smaller idle timeout, quinn's 30 seconds, since ours advertise none, and each connection's falls due on its own: the second client's links are slower, so its connection went idle later.
     let mut limit = Duration::from_secs(29);
-    while server
-        .connections
-        .iter()
-        .all(|connection| connection.lost().is_none())
-    {
+    while server.drained.is_empty() {
         limit += Duration::from_millis(1);
         assert!(limit < LIMIT);
         simulation
             .run(&mut [&mut server, &mut first, &mut second], limit)
             .unwrap();
     }
-    assert!(server.connections[1].lost().is_none());
+    // The first to time out drained at once; the other has not yet.
+    assert!(matches!(
+        server.drained[0].lost(),
+        Some(quinn_proto::ConnectionError::TimedOut)
+    ));
+    assert_eq!(server.connections.len(), 1);
+    assert!(server.connections[0].lost().is_none());
     finish(&mut simulation, &mut [&mut server, &mut first, &mut second]);
     for client in [&first, &second] {
         assert_eq!(
@@ -193,7 +195,8 @@ fn clients_share_a_quinn_server_whose_datagrams_are_duplicated() {
             Some(&ConnectionError::IdleTimeout)
         );
     }
-    for connection in &server.connections {
+    assert!(server.connections.is_empty());
+    for connection in &server.drained {
         assert!(matches!(
             connection.lost(),
             Some(quinn_proto::ConnectionError::TimedOut)
@@ -256,9 +259,9 @@ fn our_client_completes_a_handshake_with_quinn_and_closes_with(retry: bool) {
         .run(&mut [&mut server, &mut client], time + HANDSHAKE)
         .unwrap();
     assert_eq!(client.connection.state(), State::Closed);
-    let Some(quinn_proto::ConnectionError::ApplicationClosed(close)) = server.connections[0].lost()
-    else {
-        panic!("{:?}", server.connections[0].lost());
+    let quinn = server.every_connection().next().unwrap();
+    let Some(quinn_proto::ConnectionError::ApplicationClosed(close)) = quinn.lost() else {
+        panic!("{:?}", quinn.lost());
     };
     assert_eq!(
         (close.error_code.into_inner(), &close.reason[..]),
@@ -274,6 +277,46 @@ fn our_client_completes_a_handshake_with_quinn_and_closes() {
 #[test]
 fn our_client_completes_a_handshake_with_quinn_and_closes_after_its_retry() {
     our_client_completes_a_handshake_with_quinn_and_closes_with(true);
+}
+
+#[test]
+fn a_quinn_server_accepts_a_connection_after_one_drained() {
+    let (mut simulation, credentials, mut random) =
+        simulation(9, 2, LinkConfiguration::delayed(Duration::from_millis(10)));
+    let mut first = client(&credentials, &mut random);
+    let mut server = quinn_server(&credentials, &mut random, false);
+    let time = simulation
+        .run(&mut [&mut server, &mut first], HANDSHAKE)
+        .unwrap();
+    first.connection.close(VarInt::from_u32(0), b"", time);
+    let time = simulation
+        .run(&mut [&mut server, &mut first], time + HANDSHAKE)
+        .unwrap();
+    assert_eq!(server.drained.len(), 1);
+    assert!(server.connections.is_empty());
+    // quinn gives the second connection the first's handle, which now routes to it alone.
+    let mut second = Client::new(
+        credentials.connector(),
+        SERVER,
+        Version::V1,
+        &TransportParameters::default(),
+        &mut random,
+        time,
+    )
+    .unwrap();
+    simulation
+        .run(
+            &mut [&mut server, &mut first, &mut second],
+            time + HANDSHAKE,
+        )
+        .unwrap();
+    assert_eq!(second.connection.state(), State::Established);
+    assert!(second.connection.is_handshake_confirmed());
+    assert_eq!(server.connections.len(), 1);
+    assert!(server.connections[0].is_connected());
+    let every: Vec<_> = server.every_connection().collect();
+    assert_eq!(every.len(), 2);
+    assert!(every[0].lost().is_some() && every[1].lost().is_none());
 }
 
 #[test]
@@ -323,7 +366,7 @@ fn quinn_accepts_nothing_from_initial_packets_that_fail_authentication() {
     let mut client = client(&credentials, &mut random);
     let mut server = quinn_server(&credentials, &mut random, false);
     finish(&mut simulation, &mut [&mut server, &mut client]);
-    assert!(server.connections.is_empty());
+    assert_eq!(server.every_connection().count(), 0);
     // The client hears nothing, and gives up waiting.
     assert_eq!(client.connection.state(), State::Closed);
     assert_eq!(
@@ -381,29 +424,37 @@ fn a_server_sends_its_answers_in_the_order_it_wrote_them() {
 
 #[test]
 fn a_server_takes_its_connections_datagrams_in_turn() {
-    let (mut simulation, credentials, mut random) = simulation(7, 2, LinkConfiguration::IDEAL);
-    let mut first = client(&credentials, &mut random);
-    let mut second = client(&credentials, &mut random);
-    let mut server = server(&credentials, &mut random, AddressValidation::Never);
-    finish(&mut simulation, &mut [&mut server, &mut first, &mut second]);
-    // Both clients' first flights arrive at once, so the server's first answers alternate between them.
-    let answered: Vec<SocketAddr> = simulation
-        .network
-        .trace()
-        .iter()
-        .filter(|record| record.from == 0)
-        .map(|record| record.to)
-        .take(4)
-        .collect();
-    assert_eq!(
-        answered,
-        [
-            client_address(0),
-            client_address(1),
-            client_address(0),
-            client_address(1)
-        ]
-    );
+    for quinn in [false, true] {
+        let (mut simulation, credentials, mut random) = simulation(7, 2, LinkConfiguration::IDEAL);
+        let mut first = client(&credentials, &mut random);
+        let mut second = client(&credentials, &mut random);
+        let mut ours = server(&credentials, &mut random, AddressValidation::Never);
+        let mut theirs = quinn_server(&credentials, &mut random, false);
+        let server: &mut dyn base_quic_simulator::Node =
+            if quinn { &mut theirs } else { &mut ours };
+        simulation
+            .run(&mut [server, &mut first, &mut second], HANDSHAKE)
+            .unwrap();
+        // Both clients' first flights arrive at once, so the server's first answers alternate between them.
+        let answered: Vec<SocketAddr> = simulation
+            .network
+            .trace()
+            .iter()
+            .filter(|record| record.from == 0)
+            .map(|record| record.to)
+            .take(4)
+            .collect();
+        assert_eq!(
+            answered,
+            [
+                client_address(0),
+                client_address(1),
+                client_address(0),
+                client_address(1)
+            ],
+            "quinn: {quinn}"
+        );
+    }
 }
 
 #[test]

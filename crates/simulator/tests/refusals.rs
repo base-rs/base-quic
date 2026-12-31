@@ -68,7 +68,7 @@ fn quinn_refuses_to_connect_to_port_zero() {
         refused,
         Err(quinn_proto::ConnectError::InvalidRemoteAddress(_))
     ));
-    assert!(quinn.connections.is_empty());
+    assert_eq!(quinn.every_connection().count(), 0);
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn quinn_answers_a_client_of_version_2_with_version_negotiation() {
         client.connection.error(),
         Some(&ConnectionError::VersionNegotiation)
     );
-    assert!(server.connections.is_empty());
+    assert_eq!(server.every_connection().count(), 0);
 }
 
 /// Cuts every datagram node 1 sends to one octet short of the size that may carry a client's Initial packet.
@@ -127,7 +127,7 @@ fn servers_drop_initial_packets_in_datagrams_too_short_to_open_a_connection() {
     let (mut simulation, mut client, mut random, credentials) = truncated();
     let mut server = quinn_server(&credentials, &mut random, false);
     finish(&mut simulation, &mut [&mut server, &mut client]);
-    assert!(server.connections.is_empty());
+    assert_eq!(server.every_connection().count(), 0);
     assert_eq!(
         client.connection.error(),
         Some(&ConnectionError::IdleTimeout)

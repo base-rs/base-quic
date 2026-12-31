@@ -9,7 +9,7 @@
 //! - [`Simulation`]: a manual clock that runs [`Node`]s the caller keeps.
 //! - [`Client`], [`Server`] and [`Quinn`]: the nodes, base-quic's client and server and quinn's endpoint, with [`Credentials`] made from the seed.
 //!
-//! A seed fixes the schedule, which is every datagram's time, size, destination and fate, and so every outcome. It does not fix the bytes, since rustls and aws-lc choose their own key shares and client randoms.
+//! A seed fixes the schedule, which is every datagram's time, size, destination and fate, and so every outcome, within one build of the simulator and its peers. It fixes every byte the peers choose a path by, among them every connection identifier, but not all the bytes: rustls and aws-lc choose their own randoms and key shares, and quinn its stateless reset and token keys, from the operating system, and no peer acts on those bytes but to encrypt and authenticate with them.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -25,8 +25,8 @@ pub use credentials::{Credentials, SERVER_NAME};
 pub use link::{Fate, LinkConfiguration};
 pub use network::{Interference, Network, Record};
 pub use node::{
-    BaseConnection, CLIENT_ID_SIZE, Client, Quinn, QuinnConnection, RETRY_TOKEN_LIFETIME,
-    SYSTEM_START, Server,
+    BaseConnection, CLIENT_ID_SIZE, Client, QUINN_ID_SIZE, QUINN_ORIGINAL_DESTINATION_SIZE, Quinn,
+    QuinnConnection, RETRY_TOKEN_LIFETIME, SYSTEM_START, Server,
 };
 pub use random::{MILLION, Random};
-pub use simulation::{Node, STEPS_AT_ONCE_LIMIT, Simulation, Stalled};
+pub use simulation::{DATAGRAMS_AT_ONCE_LIMIT, Node, STEPS_AT_ONCE_LIMIT, Simulation, Stalled};

@@ -174,3 +174,43 @@ fn every_datagram_meets_the_same_chances_under_another_configuration() {
     }
     assert!(compared > 0);
 }
+
+#[test]
+fn a_seed_gives_the_same_fates_from_one_build_to_the_next() {
+    let millis = Duration::from_millis;
+    let mut link = Link::new(
+        LinkConfiguration {
+            delay: millis(10),
+            jitter: millis(3),
+            loss_per_million: MILLION / 4,
+            duplication_per_million: MILLION / 2,
+            reordering_per_million: MILLION / 4,
+            reordering_delay: millis(7),
+            rate: NonZeroU64::new(1_000_000),
+            queue_size_limit: 3000,
+        },
+        Random::new(1),
+    );
+    let fates: Vec<Fate> = (0..12)
+        .map(|index| link.carry(1200, millis(5 * index)))
+        .collect();
+    let at = Duration::from_nanos;
+    let delivered = |arrival, copy: Option<u64>| Fate::Delivered(at(arrival), copy.map(at));
+    assert_eq!(
+        fates,
+        [
+            delivered(12_753_413, None),
+            delivered(24_635_911, Some(18_071_007)),
+            delivered(23_943_597, Some(21_205_534)),
+            delivered(34_532_248, None),
+            delivered(32_060_431, Some(34_131_050)),
+            delivered(37_046_669, None),
+            Fate::Lost,
+            delivered(48_746_094, Some(47_774_273)),
+            delivered(51_361_264, None),
+            delivered(57_144_204, None),
+            delivered(69_587_702, Some(63_054_177)),
+            delivered(68_180_815, Some(66_411_074)),
+        ]
+    );
+}

@@ -94,16 +94,17 @@ pub enum Pairing {
     Ours(AddressValidation),
     /// base-quic's client and quinn's server, which sends a Retry if `true`.
     OurClient(bool),
-    /// quinn's client and base-quic's server.
-    OurServer,
+    /// quinn's client and base-quic's server, with its address validation.
+    OurServer(AddressValidation),
 }
 
-pub const PAIRINGS: [Pairing; 5] = [
+pub const PAIRINGS: [Pairing; 6] = [
     Pairing::Ours(AddressValidation::Never),
     Pairing::Ours(AddressValidation::Always),
     Pairing::OurClient(false),
     Pairing::OurClient(true),
-    Pairing::OurServer,
+    Pairing::OurServer(AddressValidation::Never),
+    Pairing::OurServer(AddressValidation::Always),
 ];
 
 /// What became of a run: the network's trace, and how each end finished, as text, since quinn's outcomes and ours are of different types.
@@ -128,8 +129,7 @@ pub fn finished(connection: &BaseConnection) -> String {
 /// How a quinn connection finished.
 fn quinn_finished(quinn: &Quinn) -> String {
     let connections: Vec<String> = quinn
-        .connections
-        .iter()
+        .every_connection()
         .map(|connection| {
             format!(
                 "handshaking {} connected {} lost {:?}",
@@ -169,9 +169,9 @@ pub fn run(seed: u64, pairing: Pairing, configuration: LinkConfiguration) -> Out
                 .unwrap();
             (end, finished(&client.connection), quinn_finished(&server))
         }
-        Pairing::OurServer => {
+        Pairing::OurServer(validation) => {
             let mut client = quinn_client(&credentials, &mut random);
-            let mut server = server(&credentials, &mut random, AddressValidation::Never);
+            let mut server = server(&credentials, &mut random, validation);
             let end = simulation
                 .run(&mut [&mut server, &mut client], LIMIT)
                 .unwrap();

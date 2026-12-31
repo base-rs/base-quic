@@ -142,9 +142,9 @@ fn a_node_that_stays_due_stalls_it() {
     let stalled = stalled.unwrap_err();
     assert_eq!(
         stalled,
-        Stalled {
+        Stalled::Due {
             time: Duration::ZERO,
-            node: Some(1),
+            node: 1,
         }
     );
     assert_eq!(stalled.to_string(), "node 1 stayed due at 0ns");
@@ -164,7 +164,12 @@ fn datagrams_that_keep_arriving_at_once_stall_it() {
     let stalled = simulation
         .run(&mut [&mut first, &mut second], Duration::MAX)
         .unwrap_err();
-    assert_eq!(stalled.node, None);
+    assert_eq!(
+        stalled,
+        Stalled::Arriving {
+            time: Duration::ZERO
+        }
+    );
     assert_eq!(stalled.to_string(), "datagrams kept arriving at 0ns");
 }
 
@@ -206,4 +211,38 @@ fn steps_at_instants_that_move_on_are_counted_at_each_on_its_own() {
     };
     let end = simulation.run(&mut [&mut ticking, &mut Timer::default()], Duration::MAX);
     assert_eq!(end, Ok(Duration::from_nanos(count as u64 - 1)));
+}
+
+/// A node that never stops sending to node 0.
+struct Endless;
+
+impl Node for Endless {
+    fn receive(&mut self, _: SocketAddr, _: &mut [u8], _: Duration) {}
+
+    fn send(&mut self, output: &mut [u8], _: Duration) -> Option<(SocketAddr, usize)> {
+        output[0] = 0;
+        Some((address(0), 1))
+    }
+
+    fn deadline(&mut self) -> Option<Duration> {
+        None
+    }
+
+    fn on_deadline(&mut self, _: Duration) {}
+}
+
+#[test]
+fn a_node_that_never_stops_sending_stalls_it() {
+    let mut simulation = simulation(LinkConfiguration::IDEAL);
+    let stalled = simulation
+        .run(&mut [&mut Timer::default(), &mut Endless], Duration::MAX)
+        .unwrap_err();
+    assert_eq!(
+        stalled,
+        Stalled::Sending {
+            time: Duration::ZERO,
+            node: 1,
+        }
+    );
+    assert_eq!(stalled.to_string(), "node 1 kept sending at 0ns");
 }

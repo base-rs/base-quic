@@ -16,14 +16,12 @@ use base_quic::wire::{
     RoutingConfiguration, ServerId, Version,
 };
 use bytes::BytesMut;
-use quinn_proto::{
-    ConnectionHandle, DatagramEvent, EndpointConfig, Event, HashedConnectionIdGenerator, TimeSource,
-};
+use quinn_proto::{ConnectionHandle, DatagramEvent, EndpointConfig, Event, TimeSource};
 use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 /// A connection of base-quic's, over base-endpoint's rustls provider.
@@ -308,59 +306,112 @@ impl QuinnConnection {
 pub struct Quinn {
     /// The endpoint.
     pub endpoint: quinn_proto::Endpoint,
-    /// Its connections, in the order they started.
+    /// Its connections that have not drained, in the order they started, whose handles the endpoint routes to.
     pub connections: Vec<QuinnConnection>,
+    /// Its connections that drained, in the order they drained, whose handles the endpoint may give new connections.
+    pub drained: Vec<QuinnConnection>,
     /// Whether, as a server, it answers an Initial packet that carries no Retry token with a Retry.
     pub retry: bool,
     epoch: Instant,
     system: Arc<SimulatedSystemTime>,
+    /// The sequence a client's first destination identifiers come from.
+    random: Random,
     answers: VecDeque<(SocketAddr, Vec<u8>)>,
     buffer: Vec<u8>,
+    /// The index of the connection to ask to send first, so that every connection gets its turn.
+    next: usize,
+}
+
+/// The size of the identifiers quinn's endpoints issue, its default.
+pub const QUINN_ID_SIZE: usize = 8;
+
+/// The size of the destination identifier of a quinn client's first Initial packet, its default.
+pub const QUINN_ORIGINAL_DESTINATION_SIZE: usize = 20;
+
+/// Identifiers of `SIZE` bytes from a sequence of the seed's, for quinn, whose own come from the thread's random source, and would choose which path base-quic's server takes for a Retry, as a destination identifier it may decode.
+struct SeededIds<const SIZE: usize>(Random);
+
+impl<const SIZE: usize> SeededIds<SIZE> {
+    fn next(&mut self) -> quinn_proto::ConnectionId {
+        let mut bytes = [0; SIZE];
+        self.0.fill(&mut bytes);
+        quinn_proto::ConnectionId::new(&bytes)
+    }
+}
+
+impl quinn_proto::ConnectionIdGenerator for SeededIds<QUINN_ID_SIZE> {
+    fn generate_cid(&mut self) -> quinn_proto::ConnectionId {
+        self.next()
+    }
+
+    fn cid_len(&self) -> usize {
+        QUINN_ID_SIZE
+    }
+
+    fn cid_lifetime(&self) -> Option<Duration> {
+        None
+    }
 }
 
 impl Quinn {
-    /// An endpoint, a server with `server` if it is `Some`, its random choices and its identifiers' key from `random`.
+    /// An endpoint, a server with `server` if it is `Some`, its random choices and its identifiers from `random`.
     pub fn new(server: Option<quinn_proto::ServerConfig>, random: &mut Random) -> Self {
         let mut seed = [0; 32];
         random.fill(&mut seed);
-        let key = random.next_u64();
+        let ids = Mutex::new(random.fork());
         let mut configuration = EndpointConfig::default();
-        configuration.cid_generator(move || Box::new(HashedConnectionIdGenerator::from_key(key)));
+        configuration.cid_generator(move || {
+            let mut ids = ids.lock().unwrap_or_else(PoisonError::into_inner);
+            Box::new(SeededIds::<QUINN_ID_SIZE>(ids.fork()))
+        });
         let system = Arc::new(SimulatedSystemTime(AtomicU64::new(0)));
         let server = server.map(|mut server| {
             server.time_source(Arc::clone(&system) as Arc<dyn TimeSource>);
             Arc::new(server)
         });
-        let endpoint =
-            quinn_proto::Endpoint::new(Arc::new(configuration), server, false, Some(seed));
+        // Without MTU discovery, so that every datagram is at most quinn's initial MTU, 1200 bytes.
+        let allow_mtu_discovery = false;
+        let endpoint = quinn_proto::Endpoint::new(
+            Arc::new(configuration),
+            server,
+            allow_mtu_discovery,
+            Some(seed),
+        );
         Self {
             endpoint,
             connections: Vec::new(),
+            drained: Vec::new(),
             retry: false,
             epoch: Instant::now(),
             system,
+            random: random.fork(),
             answers: VecDeque::new(),
             buffer: Vec::new(),
+            next: 0,
         }
     }
 
-    /// Starts a connection at `time` to the server at `server` with `client`.
+    /// Starts a connection at `time` to the server at `server` with `client`, whose first destination identifiers come from the endpoint's random sequence.
     ///
     /// # Errors
     ///
     /// quinn's, if it cannot start the connection.
     pub fn connect(
         &mut self,
-        client: quinn_proto::ClientConfig,
+        mut client: quinn_proto::ClientConfig,
         server: SocketAddr,
         time: Duration,
     ) -> Result<(), quinn_proto::ConnectError> {
-        let (handle, connection) = self.endpoint.connect(
-            self.epoch + time,
-            client,
-            server,
-            crate::credentials::SERVER_NAME,
-        )?;
+        let ids = Mutex::new(SeededIds::<QUINN_ORIGINAL_DESTINATION_SIZE>(
+            self.random.fork(),
+        ));
+        client.initial_dst_cid_provider(Arc::new(move || {
+            ids.lock().unwrap_or_else(PoisonError::into_inner).next()
+        }));
+        let now = self.instant(time);
+        let (handle, connection) =
+            self.endpoint
+                .connect(now, client, server, crate::credentials::SERVER_NAME)?;
         self.add(handle, connection);
         Ok(())
     }
@@ -380,10 +431,14 @@ impl Quinn {
         self.epoch + time
     }
 
-    /// Passes the connections' events for the endpoint to it, and its answers back, and keeps the connections' own events.
+    /// Passes the connections' events for the endpoint to it, and its answers back, keeps the connections' own events, and moves those that drained, whose handles the endpoint frees, to [`drained`](Self::drained).
     fn poll(&mut self) {
-        for connection in &mut self.connections {
+        let mut index = 0;
+        while index < self.connections.len() {
+            let connection = &mut self.connections[index];
+            let mut drained = false;
             while let Some(event) = connection.connection.poll_endpoint_events() {
+                drained |= event.is_drained();
                 if let Some(event) = self.endpoint.handle_event(connection.handle, event) {
                     connection.connection.handle_event(event);
                 }
@@ -391,7 +446,17 @@ impl Quinn {
             while let Some(event) = connection.connection.poll() {
                 connection.events.push(event);
             }
+            if drained {
+                self.drained.push(self.connections.remove(index));
+            } else {
+                index += 1;
+            }
         }
+    }
+
+    /// Every connection, those that drained first.
+    pub fn every_connection(&self) -> impl Iterator<Item = &QuinnConnection> {
+        self.drained.iter().chain(&self.connections)
     }
 }
 
@@ -413,9 +478,7 @@ impl Node for Quinn {
                     .connections
                     .iter_mut()
                     .find(|connection| connection.handle == handle)
-                    .expect(
-                        "the endpoint gives events only for connections it started, which stay",
-                    );
+                    .expect("the endpoint gives events only for connections that have not drained, which are those kept here");
                 connection.connection.handle_event(event);
                 None
             }
@@ -449,13 +512,17 @@ impl Node for Quinn {
         }
         let now = self.instant(time);
         self.poll();
-        for connection in &mut self.connections {
+        let count = self.connections.len();
+        for offset in 0..count {
+            let index = (self.next + offset) % count;
             self.buffer.clear();
-            // One datagram at a time, without segmentation offload, of at most quinn's initial MTU, 1200 bytes, since it runs no MTU discovery.
-            if let Some(transmit) = connection
-                .connection
-                .poll_transmit(now, 1, &mut self.buffer)
+            // One datagram at a time, without segmentation offload, of at most 1200 bytes, since the endpoint runs no MTU discovery.
+            if let Some(transmit) =
+                self.connections[index]
+                    .connection
+                    .poll_transmit(now, 1, &mut self.buffer)
             {
+                self.next = index + 1;
                 output[..transmit.size].copy_from_slice(&self.buffer[..transmit.size]);
                 return Some((transmit.destination, transmit.size));
             }
