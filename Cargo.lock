@@ -317,6 +317,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-quic-simulator"
+version = "0.0.0"
+dependencies = [
+ "base-endpoint",
+ "base-quic",
+ "bytes",
+ "quinn-proto",
+ "rcgen",
+ "rustls",
+]
+
+[[package]]
 name = "base-quic-wire"
 version = "0.0.0"
 dependencies = [

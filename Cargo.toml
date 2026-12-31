@@ -58,7 +58,7 @@ name = "retry"
 harness = false
 
 [workspace]
-members = ["crates/wire", "bake"]
+members = ["crates/wire", "crates/simulator", "bake"]
 exclude = ["crates/wire/fuzz"]
 resolver = "3"
 
