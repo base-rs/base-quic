@@ -29,6 +29,7 @@ fn a_seed_gives_the_same_run_every_time() {
             let first = run(7, pairing, configuration);
             let again = run(7, pairing, configuration);
             assert!(!first.trace.is_empty());
+            assert!(!first.identifiers.is_empty());
             assert_eq!(first, again, "{pairing:?} over {configuration:?}");
         }
     }

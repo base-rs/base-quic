@@ -27,7 +27,7 @@ pub trait Node {
 /// The most steps a simulation takes at one instant before it decides a node is stuck there.
 pub const STEPS_AT_ONCE_LIMIT: usize = 10_000;
 
-/// The most datagrams a node sends in one step before the simulation decides it will never stop.
+/// The most datagrams a node sends in one step before the simulation decides it will never stop. It bounds one node's output at one instant, so that a server answering more than 5,000 clients whose first flights, of two datagrams each, arrive at once would stall it.
 pub const DATAGRAMS_AT_ONCE_LIMIT: usize = 10_000;
 
 /// Why a simulation stopped at an instant it could not move on from.
@@ -107,6 +107,10 @@ impl Simulation {
         nodes: &mut [&mut dyn Node],
         limit: Duration,
     ) -> Result<Duration, Stalled> {
+        assert!(
+            nodes.len() <= self.network.addresses().len(),
+            "more nodes than the network has"
+        );
         let mut steps_at_once = 0;
         loop {
             for (index, node) in nodes.iter_mut().enumerate() {

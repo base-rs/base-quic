@@ -8,7 +8,7 @@
 use base_quic::connection::{ConnectionError, State};
 use base_quic::endpoint::AddressValidation;
 use base_quic::transport_parameters::TransportParameters;
-use base_quic::wire::Version;
+use base_quic::wire::{Header, Version};
 use base_quic_simulator::{
     BaseConnection, Client, Credentials, Interference, LinkConfiguration, Network, Node, Quinn,
     Random, Record, Server, Simulation,
@@ -107,10 +107,11 @@ pub const PAIRINGS: [Pairing; 6] = [
     Pairing::OurServer(AddressValidation::Always),
 ];
 
-/// What became of a run: the network's trace, and how each end finished, as text, since quinn's outcomes and ours are of different types.
+/// What became of a run: the network's trace, the identifiers of every long header sent, and how each end finished, as text, since quinn's outcomes and ours are of different types.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Outcome {
     pub trace: Vec<Record>,
+    pub identifiers: Vec<Sent>,
     pub end: Duration,
     pub client: String,
     pub server: String,
@@ -152,6 +153,10 @@ fn server_finished(server: &Server) -> String {
 /// Runs a connection of `pairing` from `seed` over links of `configuration`, until it ends or [`LIMIT`].
 pub fn run(seed: u64, pairing: Pairing, configuration: LinkConfiguration) -> Outcome {
     let (mut simulation, credentials, mut random) = simulation(seed, 1, configuration);
+    let identifiers = Identifiers::default();
+    simulation
+        .network
+        .set_interference(Box::new(identifiers.clone()));
     let (end, client, server) = match pairing {
         Pairing::Ours(validation) => {
             let mut client = client(&credentials, &mut random);
@@ -180,6 +185,7 @@ pub fn run(seed: u64, pairing: Pairing, configuration: LinkConfiguration) -> Out
     };
     Outcome {
         trace: simulation.network.trace().to_vec(),
+        identifiers: identifiers.0.take(),
         end,
         client,
         server,
@@ -202,6 +208,27 @@ pub struct FirstOctets(pub Rc<RefCell<Vec<(usize, u8)>>>);
 impl Interference for FirstOctets {
     fn interfere(&mut self, from: usize, _: SocketAddr, datagram: &mut Vec<u8>) -> bool {
         self.0.borrow_mut().push((from, datagram[0]));
+        true
+    }
+}
+
+/// A long header's node, destination identifier and source identifier.
+pub type Sent = (usize, Vec<u8>, Vec<u8>);
+
+/// The destination and source identifiers of the long header that starts every datagram sent, with the node that sent it, shared with the test that keeps the other handle; the identifiers each peer chooses, and so every path a server takes by its destinations, are the seed's.
+#[derive(Clone, Default)]
+pub struct Identifiers(pub Rc<RefCell<Vec<Sent>>>);
+
+impl Interference for Identifiers {
+    fn interfere(&mut self, from: usize, _: SocketAddr, datagram: &mut Vec<u8>) -> bool {
+        if let Ok(Header::Long(header)) = Header::parse(datagram, |_| None) {
+            let identifiers = (
+                from,
+                header.destination().to_vec(),
+                header.source().to_vec(),
+            );
+            self.0.borrow_mut().push(identifiers);
+        }
         true
     }
 }

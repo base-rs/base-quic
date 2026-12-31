@@ -329,6 +329,8 @@ pub const QUINN_ID_SIZE: usize = 8;
 pub const QUINN_ORIGINAL_DESTINATION_SIZE: usize = 20;
 
 /// Identifiers of `SIZE` bytes from a sequence of the seed's, for quinn, whose own come from the thread's random source, and would choose which path base-quic's server takes for a Retry, as a destination identifier it may decode.
+///
+/// Unlike quinn's default, which hashes part of each identifier with a key, it accepts any identifier as one it might have issued, so quinn answers a short header of an identifier it does not know with a stateless reset, where it would drop one that fails the hash.
 struct SeededIds<const SIZE: usize>(Random);
 
 impl<const SIZE: usize> SeededIds<SIZE> {

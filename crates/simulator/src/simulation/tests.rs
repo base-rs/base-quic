@@ -246,3 +246,17 @@ fn a_node_that_never_stops_sending_stalls_it() {
     );
     assert_eq!(stalled.to_string(), "node 1 kept sending at 0ns");
 }
+
+#[test]
+#[should_panic(expected = "more nodes than the network has")]
+fn more_nodes_than_the_network_has_are_refused() {
+    let mut simulation = simulation(LinkConfiguration::IDEAL);
+    let _ = simulation.run(
+        &mut [
+            &mut Timer::default(),
+            &mut Timer::default(),
+            &mut Timer::default(),
+        ],
+        Duration::MAX,
+    );
+}
